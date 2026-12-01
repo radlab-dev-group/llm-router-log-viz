@@ -53,6 +53,18 @@ def test_index_and_static_are_served(tmp_path):
         assert "LLM Router Log Viz" in response.text
 
 
+def test_ui_assets_are_revalidated(tmp_path):
+    """A cached app.js/style.css under a fresh index.html breaks the tab bar."""
+    with _client(tmp_path, "") as client:
+        index = client.get("/")
+        assert index.headers["cache-control"] == "no-cache"
+        for asset in ("/style.css", "/app.js", "/style.css?v=ui-tabs"):
+            assert client.get(asset).headers["cache-control"] == "no-cache", asset
+        # The links carry a cache-buster so already-cached copies are bypassed.
+        assert 'href="/style.css?v=' in index.text
+        assert 'src="/app.js?v=' in index.text
+
+
 def test_format_sse_envelope():
     payload = format_sse("delta", {"a": 1})
     assert payload.startswith("event: delta\n")
@@ -171,3 +183,62 @@ def test_events_endpoint_returns_enriched_history(tmp_path):
         assert [ev["seq"] for ev in client.get("/api/events", params={"limit": 1}).json()["events"]] == [1]
         assert [ev["seq"] for ev in client.get("/api/events", params={"after": 1}).json()["events"]] == [2]
         assert client.get("/api/events", params={"after": 99}).json()["events"] == []
+
+# ---------------------------------------------------------------- host view
+HOST_PROBE = (
+    "2026-11-25 22:30:04,985 DEBUG llm_router_api.core.lb.provider_strategy_facade: "
+    "[provider-monitor.status] qwen3.8:27b-UD-Q8_K_XL-66:7000 "
+    "[http://192.168.100.66:7000/] model=qwen/Qwen3.8-27B status=true reason=ok"
+)
+HOST_DOWN = (
+    "2026-11-25 22:31:05,269 DEBUG llm_router_api.core.lb.provider_strategy_facade: "
+    "[provider-monitor.status] qwen3.8:27b-UD-Q8_K_XL-66:7000 "
+    "[http://192.168.100.66:7000/] model=qwen/Qwen3.8-27B "
+    "status=false reason=unreachable (ConnectionError)"
+)
+
+
+def _wait_hosts(client, timeout: float = 3.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        body = client.get("/api/state").json()
+        if body.get("hosts") and body["hosts"].get("totals", {}).get("hosts"):
+            return body
+        time.sleep(0.05)
+    raise AssertionError("host view did not populate in time")
+
+
+def test_state_endpoint_includes_compact_host_view(tmp_path):
+    log = tmp_path / "router.log"
+    log.write_text("\n".join([HOST_PROBE, HOST_DOWN]) + "\n", encoding="utf-8")
+    app = create_app(str(log), follow=False, read_from_start=True, poll_interval=0.05)
+    with TestClient(app) as client:
+        state = _wait_hosts(client)
+        hosts = state["hosts"]
+        assert hosts["totals"]["hosts"] == 1
+        assert hosts["totals"]["probes"] == 2
+        assert hosts["totals"]["down"] == 1
+        host = hosts["hosts"][0]
+        assert host["status"] == "down"
+        assert host["effective_status"] == "down"
+        assert host["history"] == "of"
+        assert "probes" not in host, "SSE/snapshot payload stays compact"
+        assert hosts["models"][0]["model"] == "qwen/Qwen3.8-27B"
+        assert hosts["models"][0]["down"] == 1
+
+
+def test_hosts_endpoint_returns_full_probe_detail(tmp_path):
+    log = tmp_path / "router.log"
+    log.write_text("\n".join([HOST_PROBE, HOST_DOWN]) + "\n", encoding="utf-8")
+    app = create_app(str(log), follow=False, read_from_start=True, poll_interval=0.05)
+    with TestClient(app) as client:
+        _wait_hosts(client)
+        body = client.get("/api/hosts").json()
+        assert body["totals"]["hosts"] == 1
+        host = body["hosts"][0]
+        assert len(host["probes"]) == 2
+        assert host["probes"][0]["outcome"] == "ok"
+        assert host["probes"][1]["outcome"] == "failed"
+        assert host["incident_count"] == 1
+        assert host["open_incident"]["status"] == "open"
+        assert host["incidents"][0]["reason"] == "unreachable (ConnectionError)"

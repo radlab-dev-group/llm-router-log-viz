@@ -4,100 +4,148 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>LLM Router Log Viz</title>
-  <link rel="stylesheet" href="/style.css" />
+  <!-- ?v= escapes the pre-tabs copies browsers still consider fresh; the
+       server answers UI assets with Cache-Control: no-cache from now on. -->
+  <link rel="stylesheet" href="/style.css?v=ui-tabs" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-dot"></span>
       <span class="brand-title">llm-router-log-viz</span>
-      <span class="brand-sub">codex routing live view</span>
+      <span class="brand-sub" id="brand-sub">live monitor</span>
     </div>
+    <nav class="tabs" id="tabs" aria-label="zakładki">
+      <button type="button" class="tab" data-tab="live_monitor">live_monitor</button>
+      <button type="button" class="tab" data-tab="agentic_codex">agentic_codex</button>
+    </nav>
     <div class="status-row">
       <button type="button" class="pill pill-btn" id="replay-pill" title="Odtwarzanie historyczne krok po kroku (R)"><span class="dot"></span><span id="replay-text">REPLAY OFF</span></button>
       <div class="pill" id="live-pill"><span class="dot"></span><span id="live-text">CONNECTING</span></div>
-      <div class="meta">log: <span id="log-path" class="mono">—</span></div>
-      <div class="meta">events: <span id="event-count" class="mono">0</span></div>
-      <div class="meta">last: <span id="last-mode" class="mono">—</span></div>
-      <div class="meta">req: <span id="req-count" class="mono">0</span></div>
+      <div class="meta" id="log-meta">log: <span id="log-path" class="mono">—</span></div>
+      <div class="meta" id="host-meta">hosty: <span id="host-count" class="mono">—</span></div>
+      <div class="meta" id="down-meta">down: <span id="down-count" class="mono">—</span></div>
+      <div class="meta codex-only" id="events-meta">events: <span id="event-count" class="mono">0</span></div>
+      <div class="meta codex-only" id="last-meta">last: <span id="last-mode" class="mono">—</span></div>
+      <div class="meta codex-only" id="req-meta">req: <span id="req-count" class="mono">0</span></div>
     </div>
   </header>
 
-  <section class="session-strip" id="session-strip" aria-label="sesje">
-    <span class="session-strip-label">SESSIONS</span>
-    <span class="session-strip-empty muted">brak danych</span>
-  </section>
-
-  <main class="grid">
-    <section class="panel panel-raw">
+  <!-- ============================================================== live_monitor -->
+  <main id="view-live_monitor" class="live-view">
+    <section class="panel panel-monitor">
       <div class="panel-head">
         <div>
-          <div class="panel-title">RAW ROUTER LOG</div>
-          <div class="panel-sub">pełny strumień logów</div>
+          <div class="panel-title">MONITORED MODELS</div>
+          <div class="panel-sub">podsumowanie dostępności wg modelu</div>
         </div>
         <div class="panel-actions">
-          <label class="toggle"><input type="checkbox" id="raw-autoscroll" checked /> auto-scroll</label>
+          <span class="legend-item"><span class="sw sw-mint"></span>up</span>
+          <span class="legend-item"><span class="sw sw-red"></span>down</span>
+          <span class="legend-item"><span class="sw sw-line"></span>stale / unknown</span>
         </div>
       </div>
-      <div class="terminal" id="raw-log"></div>
+      <div class="model-grid" id="model-grid"></div>
     </section>
 
-    <section class="panel panel-codex">
+    <section class="panel panel-monitor">
       <div class="panel-head">
         <div>
-          <div class="panel-title">CODEX ROUTING (EXTRACTED)</div>
-          <div class="panel-sub">wycięte decyzje Codexa</div>
+          <div class="panel-title">HOSTS / PROBES</div>
+          <div class="panel-sub">dostępność host po hoście — tick = kolejna próbka (starze → nowe)</div>
         </div>
         <div class="panel-actions">
-          <label class="toggle"><input type="checkbox" id="codex-autoscroll" checked /> auto-scroll</label>
+          <label class="toggle"><input type="checkbox" id="monitor-detail" checked /> szczegóły</label>
+          <span class="muted" id="monitor-note"></span>
         </div>
       </div>
-      <div class="terminal" id="codex-log"></div>
-    </section>
-
-    <section class="panel panel-graph">
-      <div class="panel-head">
-        <div>
-          <div class="panel-title">PHASE TRANSITION DIAGRAM</div>
-          <div class="panel-sub">przejścia między kolejnymi decyzjami routingu</div>
-        </div>
-        <div class="panel-actions">
-          <span class="legend-item"><span class="sw sw-mint"></span>aktywny</span>
-          <span class="legend-item"><span class="sw sw-line"></span>przejście</span>
-        </div>
-      </div>
-      <div class="graph-wrap">
-        <svg id="phase-graph" viewBox="0 0 920 360" preserveAspectRatio="xMidYMin meet"></svg>
-      </div>
-    </section>
-
-    <section class="panel panel-timeline">
-      <div class="panel-head">
-        <div>
-          <div class="panel-title">TIMELINE / COUNTERS</div>
-          <div class="panel-sub">ostatnie decyzje i agregaty</div>
-        </div>
-      </div>
-      <div class="timeline-body">
-        <div class="counters" id="counters"></div>
-        <div class="timeline-table-wrap">
-          <table class="timeline-table">
-            <thead>
-              <tr>
-                <th>czas</th>
-                <th>mode</th>
-                <th>source</th>
-                <th>model</th>
-                <th>host</th>
-                <th>dur</th>
-              </tr>
-            </thead>
-            <tbody id="timeline-body"></tbody>
-          </table>
-        </div>
+      <div class="monitor-body">
+        <div class="host-grid" id="host-grid"></div>
+        <aside class="host-detail" id="host-detail">
+          <div class="host-detail-empty muted">wybierz host, aby zobaczyć szczegóły</div>
+        </aside>
       </div>
     </section>
   </main>
+
+  <!-- ========================================================= agentic_codex -->
+  <div id="view-agentic_codex" class="codex-view">
+    <section class="session-strip" id="session-strip" aria-label="sesje">
+      <span class="session-strip-label">SESSIONS</span>
+      <span class="session-strip-empty muted">brak danych</span>
+    </section>
+
+    <div class="grid">
+      <section class="panel panel-raw">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">RAW ROUTER LOG</div>
+            <div class="panel-sub">pełny strumień logów</div>
+          </div>
+          <div class="panel-actions">
+            <label class="toggle"><input type="checkbox" id="raw-autoscroll" checked /> auto-scroll</label>
+          </div>
+        </div>
+        <div class="terminal" id="raw-log"></div>
+      </section>
+
+      <section class="panel panel-codex">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">CODEX ROUTING (EXTRACTED)</div>
+            <div class="panel-sub">wycięte decyzje Codexa</div>
+          </div>
+          <div class="panel-actions">
+            <label class="toggle"><input type="checkbox" id="codex-autoscroll" checked /> auto-scroll</label>
+          </div>
+        </div>
+        <div class="terminal" id="codex-log"></div>
+      </section>
+
+      <section class="panel panel-graph">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">PHASE TRANSITION DIAGRAM</div>
+            <div class="panel-sub">przejścia między kolejnymi decyzjami routingu</div>
+          </div>
+          <div class="panel-actions">
+            <span class="legend-item"><span class="sw sw-mint"></span>aktywny</span>
+            <span class="legend-item"><span class="sw sw-line"></span>przejście</span>
+          </div>
+        </div>
+        <div class="graph-wrap">
+          <svg id="phase-graph" viewBox="0 0 920 360" preserveAspectRatio="xMidYMin meet"></svg>
+        </div>
+      </section>
+
+      <section class="panel panel-timeline">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">TIMELINE / COUNTERS</div>
+            <div class="panel-sub">ostatnie decyzje i agregaty</div>
+          </div>
+        </div>
+        <div class="timeline-body">
+          <div class="counters" id="counters"></div>
+          <div class="timeline-table-wrap">
+            <table class="timeline-table">
+              <thead>
+                <tr>
+                  <th>czas</th>
+                  <th>mode</th>
+                  <th>source</th>
+                  <th>model</th>
+                  <th>host</th>
+                  <th>dur</th>
+                </tr>
+              </thead>
+              <tbody id="timeline-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
 
   <footer class="footer">
     <span>llm-router-log-viz</span>
@@ -135,6 +183,6 @@
     </button>
   </div>
 
-  <script src="/app.js"></script>
+  <script src="/app.js?v=ui-tabs"></script>
 </body>
 </html>

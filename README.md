@@ -3,17 +3,57 @@
 A small, local dashboard that visualises **Codex routing decisions live** from
 `llm-router` logs.
 
-It tails a router log file, extracts the routing decisions and shows them in one window:
+It tails a router log file and shows two views, switchable from the tab bar
+(`live_monitor` first — `1`/`2` on the keyboard or click; the choice is remembered):
 
-- **RAW ROUTER LOG** – the full log stream, terminal style
-- **CODEX ROUTING (EXTRACTED)** – only the `Codex routing: ...` decisions, each enriched
-  with the backend host, HTTP status and response time of the request it decided, plus the
-  semantic classifier's margin/target from the `CodexRouting: ...` line
-- **PHASE TRANSITION DIAGRAM** – graph of transitions between consecutive routing decisions
-- **TIMELINE / COUNTERS** – most recent decisions (mode, source, model, backend host, duration)
-  and aggregate counters
-- **SESSIONS** – a session strip; an idle period longer than `--session-gap` opens a new session
-- **REPLAY BAR** – bottom bar for step-by-step playback of the decision history (see below)
+- **live_monitor** — backend host availability from the provider monitor:
+  per-model availability (`MONITORED MODELS`), per-host health cards with
+  probe history, incidents and a detail panel (`HOSTS / PROBES`). Hosts are
+  identified by their config id / URL, enriched with the engine name from
+  `Request model ...` lines, and grouped by model.
+- **agentic_codex** — the original view:
+
+  - RAW ROUTER LOG – the full log stream, terminal style
+  - CODEX ROUTING (EXTRACTED) – only the `Codex routing: ...` decisions, each enriched
+    with the backend host, HTTP status and response time of the request it decided, plus the
+    semantic classifier's margin/target from the `CodexRouting: ...` line
+  - PHASE TRANSITION DIAGRAM – graph of transitions between consecutive routing decisions
+  - TIMELINE / COUNTERS – most recent decisions (mode, source, model, backend host, duration)
+    and aggregate counters
+  - SESSIONS – a session strip; an idle period longer than `--session-gap` opens a new session
+  - REPLAY BAR – bottom bar for step-by-step playback of the decision history (see below)
+
+## Host availability view (live_monitor)
+
+The live_monitor tab reads the router's provider monitor and keep-alive lines:
+
+```text
+[provider-monitor.status] <config_id> [<probe_url>] model=<model> status=true reason=ok
+[provider-monitor.status] <config_id> [<probe_url>] model=<model> status=false reason=unreachable (ConnectionError)
+[provider-monitor.status] <config_id> [<probe_url>] model=<model> status=unchanged reason=unreachable (ConnectionError) (transient, 1/2)
+[provider-monitor] provider unavailable model=<model> id=<config_id> probe_url=<url> reason=unreachable (ConnectionError)
+[provider-monitor] keys to check: ['monitor:providers:qwen/Qwen3.8-27B', ...]
+[keep-alive] _is_host_free current_model='<m>' requested_model='<m>' host=<http://host:port>
+```
+
+For each host the monitor reports: `up` / `down` / `unknown`, ok/failed/unchanged probe
+counts, the rolling availability percentage, the probe cadence, the current streak, a
+sparkline of the last probes, the open incident and the recent incident history. A host
+that stops being probed is reported as *stale* (measured on the log clock, so finished
+log files replay faithfully). Transient failures (`status=unchanged` — the probe failed
+but the router kept the previous verdict) are counted separately and never flip a host.
+
+Hosts can also appear from `Request model ... [engine: http://host:port]` lines (e.g. a
+backend that serves traffic before any monitor line): they are marked *traffic* and show
+as `unknown` until the monitor reports. Everything is grouped by model; groups with a
+down host sort first.
+
+Two HTTP endpoints carry this data:
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /api/hosts` | Full host detail: per-probe history, incident list, engine, keep-alive hints |
+| `GET /api/state` | Also carries a compact host view (history as a sparkline string) for the live stream |
 
 The dashboard reads routing **decisions from logs**. It does not expose anything about the
 model's internal state.
@@ -50,6 +90,7 @@ The dashboard only **reads** the log file; it never writes to it.
 | `--host HOST` | `127.0.0.1` | Bind address |
 | `--port PORT` | `8787` | Bind port |
 | `--session-gap SEC` | `120` | Idle time that starts a new session |
+| `--probe-stale-after SEC` | `120` | Seconds without a probe after which a host stops being reported as up/down |
 | `--max-events N` | `5000` | Routing decisions kept in memory for replay |
 | `--poll-interval SEC` | `0.5` | How often the log file is polled |
 | `--no-follow` | off | Read existing content, then stop |
@@ -163,12 +204,19 @@ previous one.
 | --- | --- |
 | `GET /` | Dashboard |
 | `GET /api/health` | Liveness probe |
-| `GET /api/state` | Full snapshot: events, raw lines, requests, sessions, graph and counters, plus a cursor |
+| `GET /api/state` | Full snapshot: events, raw lines, requests, sessions, graph and counters, compact host view, plus a cursor |
+| `GET /api/hosts` | Full host availability view (per-host detail) |
 | `GET /api/events?after=<seq>&limit=<n>` | Retained routing decisions, oldest first (enriched with `host`/`status`/`duration_ms`, `seq`, `session`), for replay; `after` pages forward, `limit` caps page size |
 | `GET /api/stream` | Server-Sent Events: one `full` event, then `delta` events carrying only new lines and recomputed aggregates |
 
 The frontend uses `EventSource` and appends only new lines; if `EventSource` is
 unavailable it falls back to polling `/api/state`.
+
+`/`, `/style.css` and `/app.js` are answered with `Cache-Control: no-cache`
+(revalidated by `ETag`, so an unchanged file is a `304`). Without that
+directive browsers apply heuristic freshness and can pair a fresh `index.html`
+with a cached `app.js`/`style.css` — the tab bar then renders without its
+styles and without its click handlers.
 
 ## Project layout
 
@@ -184,6 +232,7 @@ llm-router-log-viz/
     __main__.py             # `python3 -m llm_router_log_viz`
     parser.py               # parse `Codex routing:` lines
     events.py               # correlate POST / decision / provider / Response
+    hosts.py                # provider-monitor -> host availability (live_monitor)
     state.py                # sessions, counters, per-session transitions
     watcher.py              # tail / follow the log file
     server.py               # FastAPI app, HTTP API, SSE, static frontend
@@ -196,6 +245,7 @@ llm-router-log-viz/
     test_state.py
     test_watcher.py
     test_events.py
+    test_hosts.py           # host availability parsing/aggregation
     test_sessions.py
     test_server_api.py
     test_full_graph_log.py  # pins the full transition-graph fixture coverage

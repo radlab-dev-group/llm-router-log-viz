@@ -52,6 +52,23 @@
   const rpExit = document.getElementById("rp-exit");
   const rpExitBadge = document.getElementById("rp-exit-badge");
   const rawPanelEl = document.querySelector(".panel-raw");
+  const tabsEl = document.getElementById("tabs");
+  const brandSubEl = document.getElementById("brand-sub");
+  // View containers toggled by the tab bar. Their display is also written
+  // inline (see setTab): an author rule in a stale cached style.css would
+  // otherwise keep both views on screen, inline styles beat it.
+  const viewEls = {
+    live_monitor: document.getElementById("view-live_monitor"),
+    agentic_codex: document.getElementById("view-agentic_codex"),
+  };
+  const VIEW_DISPLAY = { live_monitor: "grid", agentic_codex: "block" };
+  const modelGridEl = document.getElementById("model-grid");
+  const hostGridEl = document.getElementById("host-grid");
+  const hostDetailEl = document.getElementById("host-detail");
+  const monitorNoteEl = document.getElementById("monitor-note");
+  const monitorDetailToggle = document.getElementById("monitor-detail");
+  const hostCountEl = document.getElementById("host-count");
+  const downCountEl = document.getElementById("down-count");
 
   // Client-side mirror of routing events: keeps deltas cheap (append, no refetch).
   let clientEvents = [];
@@ -92,6 +109,26 @@
     if (!ts) return "—";
     const idx = ts.indexOf(" ");
     return idx > 0 ? ts.slice(idx + 1) : ts;
+  }
+
+  function fmtPct(value) {
+    return value == null ? "—" : `${Number(value).toFixed(1)}%`;
+  }
+
+  function fmtDuration(ms) {
+    if (ms == null) return "—";
+    const total = Math.round(ms / 1000);
+    if (total < 60) return `${total}s`;
+    const minutes = Math.floor(total / 60);
+    const seconds = total % 60;
+    if (minutes < 60) return `${minutes}m ${seconds}s`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours}h ${minutes % 60}m`;
+    return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+  }
+
+  function fmtInterval(seconds) {
+    return seconds == null ? "—" : `${Number(seconds).toFixed(1)}s`;
   }
 
   // ------------------------------------------------------------------ layout
@@ -339,10 +376,20 @@
 
   function applyHeader(state) {
     logPathEl.textContent = state.log_path || logPathEl.textContent || "—";
+    if (state.hosts) renderMonitorHeader(state.hosts);
     eventCountEl.textContent = String(state.total_events || 0);
     lastModeEl.textContent = state.last_event ? state.last_event.mode : "—";
     const cursor = state.cursor || {};
     reqCountEl.textContent = String(cursor.requests != null ? cursor.requests : (state.requests || []).length);
+  }
+
+  function updateLiveView() {
+    if (activeTab === "live_monitor") {
+      renderLiveMonitor();
+      liveViewDirty = false;
+    } else {
+      liveViewDirty = true;
+    }
   }
 
   function renderFull(state) {
@@ -357,6 +404,7 @@
     renderTimeline();
     renderGraph(state);
     renderSessions(state);
+    updateLiveView();
   }
 
   function renderDelta(delta) {
@@ -366,6 +414,7 @@
       // and surface how much has piled up behind the scrubber.
       absorbIntoReplay(delta.events);
       if (delta.raw_lines && delta.raw_lines.length) replay.pendingRaw.push(...delta.raw_lines);
+      updateLiveView();
       return;
     }
     if (delta.events && delta.events.length) {
@@ -378,6 +427,7 @@
     renderTimeline();
     renderGraph(lastState);
     renderSessions(lastState);
+    updateLiveView();
   }
 
   // ------------------------------------------------------------------ replay
@@ -697,9 +747,21 @@
     // The target is an element for normal focus, but can be the document itself
     // (no focus / programmatic dispatch), and Document has no closest().
     const target = e.target;
-    if (target && typeof target.closest === "function" && target.closest("input, select, textarea, button")) return;
+    const inField = target && typeof target.closest === "function"
+      && target.closest("input, select, textarea");
+    if (inField) return;
+    if (e.key === "1" || e.key === "2") {
+      setTab(TABS[parseInt(e.key, 10) - 1]);
+      e.preventDefault();
+      return;
+    }
+    if (target && typeof target.closest === "function" && target.closest("button")) return;
     if (!replay.active) {
-      if (e.key === "r" || e.key === "R") { startReplay(); e.preventDefault(); }
+      // Replay belongs to the routing view; ignore it from the live monitor.
+      if ((e.key === "r" || e.key === "R") && activeTab === "agentic_codex") {
+        startReplay();
+        e.preventDefault();
+      }
       return;
     }
     if (e.key === "r" || e.key === "R") { stopReplay(); e.preventDefault(); }
@@ -710,6 +772,300 @@
     else if (e.key === "End") { jumpReplay(replayStepCount() - 1); e.preventDefault(); }
     else if (e.key === "Escape") { stopReplay(); }
   });
+
+
+  // ================================================================== tabs
+  const TABS = ["live_monitor", "agentic_codex"];
+  const TAB_SUBS = {
+    live_monitor: "live monitor",
+    agentic_codex: "codex routing live view",
+  };
+
+  let activeTab = "live_monitor";
+  let liveViewDirty = false;
+
+  function readStoredTab() {
+    const hash = (window.location.hash || "").replace(/^#\/?/, "");
+    if (TABS.includes(hash)) return hash;
+    const stored = window.localStorage.getItem("lrlviz.tab");
+    if (stored && TABS.includes(stored)) return stored;
+    return "live_monitor";
+  }
+
+  // View gating lives in the stylesheet (body[data-tab=…]); the inline styles
+  // are a second, cache-proof source so a stale style.css can never leave both
+  // views on screen or make the tab bar look dead.
+  function applyViewVisibility(tab) {
+    for (const name of TABS) {
+      const viewEl = viewEls[name];
+      if (!viewEl) continue;
+      viewEl.style.display = name === tab ? (VIEW_DISPLAY[name] || "") : "none";
+    }
+    const codexOnly = tab === "agentic_codex" ? "" : "none";
+    for (const el of document.querySelectorAll(".codex-only")) {
+      el.style.display = codexOnly;
+    }
+    if (replayPill) replayPill.style.display = codexOnly;
+    if (replayBarEl) replayBarEl.style.display = codexOnly;
+  }
+
+  function setTab(tab, options) {
+    if (!TABS.includes(tab)) return;
+    const previousTab = activeTab;
+    activeTab = tab;
+    document.body.dataset.tab = tab;
+    applyViewVisibility(tab);
+    for (const el of tabsEl.querySelectorAll(".tab")) {
+      el.classList.toggle("active", el.dataset.tab === tab);
+    }
+    if (brandSubEl) brandSubEl.textContent = TAB_SUBS[tab] || "";
+    try { window.localStorage.setItem("lrlviz.tab", tab); } catch (err) { /* private mode */ }
+    const pushHash = !options || options.pushHash !== false;
+    if (pushHash && window.location.hash !== `#/${tab}`) {
+      history.replaceState(null, "", `#/${tab}`);
+    }
+    if (tab === "live_monitor") {
+      renderLiveMonitor();
+      liveViewDirty = false;
+    }
+    if (previousTab === "agentic_codex" && tab !== "agentic_codex" && replay.active) {
+      // Replay drives the routing view only; leaving it returns to live.
+      stopReplay();
+    }
+  }
+
+  tabsEl.addEventListener("click", (e) => {
+    const tab = e.target.closest(".tab");
+    if (tab) setTab(tab.dataset.tab);
+  });
+  window.addEventListener("hashchange", () => {
+    const tab = readStoredTab();
+    if (tab !== activeTab) setTab(tab, { pushHash: false });
+  });
+
+  // ========================================================== live monitor
+  // Compact host view (model / streaks / availability / sparkline) from
+  // SSE state; per-host detail (incidents, recent probes) is fetched from
+  // GET /api/hosts on demand.
+
+  let lastHostsState = null;
+  let lastDetailFetch = 0;
+  let selectedHostKey = null;
+  let hostDetail = null;   // full payload for the selected host
+  let hostDetailKey = null;
+
+  function currentHostsPayload() {
+    return (lastState && lastState.hosts) || null;
+  }
+
+  function statusPill(status, stale) {
+    if (stale) {
+      return `<span class="status-pill st-unknown">stale</span>`;
+    }
+    if (status === "up") return `<span class="status-pill st-up">up</span>`;
+    if (status === "down") return `<span class="status-pill st-down">down</span>`;
+    return `<span class="status-pill st-unknown">—</span>`;
+  }
+
+  function sparkHtml(history, title) {
+    const chars = (history || "").split("");
+    if (!chars.length) {
+      return `<div class="spark" title="brak próbek"><span class="muted" style="font-size:10px">brak próbek</span></div>`;
+    }
+    const ticks = chars.map((ch) => `<span class="tick ${ch === "o" ? "o" : ch === "f" ? "f" : "u"}"></span>`).join("");
+    return `<div class="spark" title="${esc(title || "")}">${ticks}</div>`;
+  }
+
+  function renderModelCards(models, totals) {
+    if (!models.length) {
+      modelGridEl.innerHTML = `<div class="muted" style="padding:4px 2px">brak modeli — logi nie zawierają monitorowanych backendów</div>`;
+      return;
+    }
+    modelGridEl.innerHTML = models.map((group) => {
+      const verdicts = (group.ok || 0) + (group.failed || 0);
+      const pct = group.availability_pct;
+      const total = group.host_count || 0;
+      const up = group.up || 0, down = group.down || 0, unknown = group.unknown || 0;
+      const seg = (n, cls) => total ? `<div class="avail-seg ${cls}" style="width:${(100 * n / total).toFixed(1)}%"></div>` : "";
+      const cls = down > 0 ? "down" : (unknown === total && total ? "unknown" : "");
+      return `
+        <article class="model-card ${down > 0 ? "has-down" : ""}">
+          <div class="model-card-head">
+            <div class="model-name" title="${esc(group.model)}">${esc(group.model)}</div>
+            <div class="model-avail ${cls}">${fmtPct(pct)}</div>
+          </div>
+          <div class="avail-bar" role="img" aria-label="udostępnienie ${esc(fmtPct(pct))}">
+            ${seg(up, "up")}${seg(down, "down")}${seg(unknown, "unknown")}
+          </div>
+          <div class="model-stats">
+            <span>hosty <b>${total}</b></span>
+            <span class="stat-up">up <b>${up}</b></span>
+            <span class="stat-down">down <b>${down}</b></span>
+            ${unknown ? `<span>unknown <b>${unknown}</b></span>` : ""}
+            ${group.stale ? `<span>stale <b>${group.stale}</b></span>` : ""}
+            <span>probes <b>${group.probes || 0}</b></span>
+            ${group.incidents ? `<span>awarii <b>${group.incidents}</b></span>` : ""}
+          </div>
+        </article>
+      `;
+    }).join("");
+  }
+
+  function renderHostCards(hosts) {
+    if (!hosts.length) {
+      hostGridEl.innerHTML = `<div class="muted" style="padding:4px 2px">brak hostów w logach</div>`;
+      return;
+    }
+    hostGridEl.innerHTML = hosts.map((h) => {
+      const status = h.effective_status || h.status;
+      const title = h.config_id ? `config id: ${h.config_id}` : h.label;
+      const openInc = h.open_incident;
+      const incNote = openInc
+        ? `<span class="host-reason err">awaria od ${esc(shortTs(openInc.started_ts))} — ${esc(fmtDuration(openInc.duration_ms))}</span>`
+        : (h.last_reason && h.last_reason !== "-" ? `<span class="host-reason ${status === "down" ? "err" : ""}">${esc(h.last_reason)}</span>` : "");
+      const busy = h.keep_alive ? (h.keep_alive.busy ? "busy" : "free") : null;
+      return `
+        <article class="host-card st-${status} ${selectedHostKey === h.key ? "selected" : ""}" data-host-key="${esc(h.key)}" title="${esc(title)}">
+          <div class="host-card-head">
+            <div class="host-label">${esc(h.label)}</div>
+            ${statusPill(status, h.stale)}
+          </div>
+          <div class="host-model" title="${esc(h.engine || "")}">${esc(h.model || "unknown")}${h.engine && h.engine !== "-" ? ` · ${esc(h.engine)}` : ""}</div>
+          ${sparkHtml(h.history, `${h.ok_count} ok / ${h.failed_count} fail / ${h.unchanged_count} unchanged`)}
+          <div class="host-meta-row">
+            <span><span class="k">dostępność</span> <b>${fmtPct(h.availability_pct)}</b></span>
+            <span><span class="k">probe</span> ${fmtInterval(h.probe_interval_s)}</span>
+            <span><span class="k">ok</span> ${h.ok_count} · <span class="k">fail</span> ${h.failed_count} · <span class="k">unch</span> ${h.unchanged_count}</span>
+            ${h.unavailable_count ? `<span><span class="k">warn</span> ${h.unavailable_count}</span>` : ""}
+          </div>
+          ${busy ? `<div class="host-meta-row"><span><span class="k">keep-alive</span> <b>${esc(busy)}</b></span></div>` : ""}
+          ${incNote}
+        </article>
+      `;
+    }).join("");
+  }
+
+  function renderMonitorHeader(payload) {
+    if (!payload) return;
+    const totals = payload.totals || {};
+    const hosts = payload.hosts || [];
+    hostCountEl.textContent = String(totals.hosts != null ? totals.hosts : hosts.length);
+    const down = totals.down || 0;
+    downCountEl.textContent = String(down);
+    downCountEl.style.color = down > 0 ? "var(--red)" : "var(--fg)";
+    if (monitorNoteEl) {
+      const stale = totals.stale || 0;
+      monitorNoteEl.textContent = stale ? `${stale} stale` : "";
+    }
+  }
+
+  // ------------------------------------------------- per-host detail panel
+  function detailFor(hostKey) {
+    return hostDetail && hostDetailKey === hostKey ? hostDetail : null;
+  }
+
+  function renderHostDetail() {
+    if (!hostDetailEl) return;
+    if (!selectedHostKey) {
+      hostDetailEl.innerHTML = `<div class="host-detail-empty muted">wybierz host, aby zobaczyć szczegóły</div>`;
+      return;
+    }
+    const detail = detailFor(selectedHostKey);
+    const payload = currentHostsPayload();
+    const host = detail || (payload && payload.hosts.find((h) => h.key === selectedHostKey));
+    if (!host) {
+      hostDetailEl.innerHTML = `<div class="host-detail-empty muted">host zniknął z logów</div>`;
+      return;
+    }
+    const incidents = (detail && detail.incidents) || host.incidents || [];
+    // The full probe list comes from GET /api/hosts; the compact view has none.
+    const probes = (detail && detail.probes) || null;
+    const incRows = incidents.length
+      ? incidents.slice(-12).reverse().map((inc) => {
+        const open = inc.status === "open";
+        return `<div class="inc ${open ? "open" : ""}">
+          <div><b>${open ? "AWARIA" : "zakończona"}</b> — ${esc(shortTs(inc.started_ts))} → ${open ? "teraz" : esc(shortTs(inc.ended_ts))}</div>
+          <div>${inc.duration_ms != null ? esc(fmtDuration(inc.duration_ms)) : ""} · ${esc(inc.reason || "-")}</div>
+        </div>`;
+      }).join("")
+      : `<div class="muted">brak awarii</div>`;
+    let probeRows = `<div class="muted">brak próbek — monitor jeszcze nie zgłosił wyniku dla tego hosta</div>`;
+    if (probes && probes.length) {
+      probeRows = probes.slice(-15).reverse().map((pr) => {
+        const cls = pr.outcome === "failed" ? "f" : (pr.outcome === "unchanged" ? "u" : "");
+        const label = pr.outcome === "ok" ? "ok" : pr.outcome === "failed" ? "FAIL" : "unch";
+        return `<div class="probe-line ${cls}"><span class="ts">${esc(shortTs(pr.ts))}</span><span>${esc(label)}</span><span>${esc(pr.reason || "")}</span></div>`;
+      }).join("");
+    }
+    hostDetailEl.innerHTML = `
+      <h3>${esc(host.label)}</h3>
+      <div class="kv-row"><span class="k">status</span><span>${statusPill(host.effective_status || host.status, host.stale)}</span></div>
+      <div class="kv-row"><span class="k">model</span><span>${esc(host.model || "-")}</span></div>
+      <div class="kv-row"><span class="k">engine</span><span>${esc(host.engine || "-")}</span></div>
+      <div class="kv-row"><span class="k">config id</span><span>${esc(host.config_id || "-")}</span></div>
+      <div class="kv-row"><span class="k">host</span><span>${esc(host.host_url || "-")}</span></div>
+      <div class="kv-row"><span class="k">dostępność</span><span>${fmtPct(host.availability_pct)}</span></div>
+      <div class="kv-row"><span class="k">ok / fail</span><span>${host.ok_count} / ${host.failed_count}</span></div>
+      <div class="kv-row"><span class="k">unch / warn</span><span>${host.unchanged_count} / ${host.unavailable_count}</span></div>
+      <div class="kv-row"><span class="k">cadencja</span><span>${fmtInterval(host.probe_interval_s)}</span></div>
+      <div class="kv-row"><span class="k">first seen</span><span>${esc(shortTs(host.first_seen_ts))}</span></div>
+      <div class="kv-row"><span class="k">last seen</span><span>${esc(shortTs(host.last_seen_ts))}</span></div>
+      ${host.keep_alive ? `<div class="kv-row"><span class="k">keep-alive</span><span>${host.keep_alive.busy ? "busy" : "free"} — ${esc(host.keep_alive.requested_model || "")}</span></div>` : ""}
+      <div class="section"><h3>awarie (${incidents.length})</h3>${incRows}</div>
+      <div class="section"><h3>ostatnie próbki</h3>${probeRows}</div>
+    `;
+  }
+
+  function refreshHostDetail(force) {
+    if (!selectedHostKey) return;
+    const now = Date.now();
+    if (!force && now - lastDetailFetch < 2000) return;
+    lastDetailFetch = now;
+    fetch("/api/hosts", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body) => {
+        if (!body) { renderHostDetail(); return; }
+        const found = (body.hosts || []).find((h) => h.key === selectedHostKey);
+        hostDetailKey = found ? selectedHostKey : null;
+        hostDetail = found || null;
+        renderHostDetail();
+      })
+      .catch(() => renderHostDetail());
+  }
+
+  function renderLiveMonitor() {
+    const payload = currentHostsPayload();
+    if (payload && payload.hosts) renderMonitorHeader(payload);
+    if (!payload) {
+      modelGridEl.innerHTML = `<div class="muted" style="padding:4px 2px">czekam na dane…</div>`;
+      hostGridEl.innerHTML = `<div class="muted" style="padding:4px 2px">czekam na dane…</div>`;
+      return;
+    }
+    renderModelCards(payload.models || [], payload.totals || {});
+    renderHostCards(payload.hosts || []);
+    renderHostDetail();
+    if (selectedHostKey && !hostDetail) refreshHostDetail(true);
+  }
+
+  hostGridEl.addEventListener("click", (e) => {
+    const card = e.target.closest(".host-card");
+    if (!card) return;
+    const key = card.dataset.hostKey;
+    const toggle = selectedHostKey === key;
+    selectedHostKey = toggle ? null : key;
+    hostDetail = null; hostDetailKey = null;
+    hostGridEl.querySelectorAll(".host-card").forEach((el) => {
+      el.classList.toggle("selected", el.dataset.hostKey === selectedHostKey);
+    });
+    if (selectedHostKey) refreshHostDetail(true);
+    renderHostDetail();
+  });
+
+  if (monitorDetailToggle) {
+    monitorDetailToggle.addEventListener("change", () => {
+      hostDetailEl.style.display = monitorDetailToggle.checked ? "" : "none";
+    });
+  }
 
   // ---------------------------------------------------------------- streaming
   function setLive(ok) {
@@ -746,5 +1102,6 @@
     setTimeout(legacyPoll, 1000);
   }
 
+  setTab(readStoredTab(), { pushHash: false });
   connect();
 })();

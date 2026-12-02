@@ -60,8 +60,15 @@
   const viewEls = {
     live_monitor: document.getElementById("view-live_monitor"),
     agentic_codex: document.getElementById("view-agentic_codex"),
+    agentic_knowledge: document.getElementById("view-agentic_knowledge"),
+    diagnostics: document.getElementById("view-diagnostics"),
   };
-  const VIEW_DISPLAY = { live_monitor: "grid", agentic_codex: "block" };
+  const VIEW_DISPLAY = {
+    live_monitor: "grid",
+    agentic_codex: "block",
+    agentic_knowledge: "grid",
+    diagnostics: "grid",
+  };
   const modelGridEl = document.getElementById("model-grid");
   const hostGridEl = document.getElementById("host-grid");
   const hostDetailEl = document.getElementById("host-detail");
@@ -69,6 +76,25 @@
   const monitorDetailToggle = document.getElementById("monitor-detail");
   const hostCountEl = document.getElementById("host-count");
   const downCountEl = document.getElementById("down-count");
+  // agentic_knowledge view
+  const knWiringEl = document.getElementById("kn-wiring");
+  const knMiningEl = document.getElementById("kn-mining");
+  const knSearchEl = document.getElementById("kn-search");
+  const knWorkerEl = document.getElementById("kn-worker");
+  const knScopesEl = document.getElementById("kn-scopes");
+  const knFeedEl = document.getElementById("kn-feed");
+  const knFeedNoteEl = document.getElementById("kn-feed-note");
+  const knFailuresOnly = document.getElementById("kn-failures-only");
+  const knowledgeCountEl = document.getElementById("knowledge-count");
+  const knowledgeWorkerEl = document.getElementById("knowledge-worker");
+  // diagnostics view
+  const diagSubsystemsEl = document.getElementById("diag-subsystems");
+  const diagServicesEl = document.getElementById("diag-services");
+  const diagStartupEl = document.getElementById("diag-startup");
+  const diagFeedEl = document.getElementById("diag-feed");
+  const diagFeedNoteEl = document.getElementById("diag-feed-note");
+  const diagErrorsOnly = document.getElementById("diag-errors-only");
+  const diagCountEl = document.getElementById("diag-count");
 
   // Client-side mirror of routing events: keeps deltas cheap (append, no refetch).
   let clientEvents = [];
@@ -381,6 +407,33 @@
     lastModeEl.textContent = state.last_event ? state.last_event.mode : "—";
     const cursor = state.cursor || {};
     reqCountEl.textContent = String(cursor.requests != null ? cursor.requests : (state.requests || []).length);
+    applyKnowledgeHeader(state.knowledge);
+    applyDiagnosticsHeader(state.diagnostics);
+  }
+
+  function applyKnowledgeHeader(knowledge) {
+    if (!knowledgeCountEl) return;
+    const plugin = (knowledge && knowledge.plugin) || {};
+    knowledgeCountEl.textContent = plugin.requests
+      ? `${plugin.requests} req / ${plugin.mined_events || 0} min`
+      : "—";
+    if (knowledgeWorkerEl) {
+      const worker = (knowledge && knowledge.worker) || {};
+      const state = worker.state || "unknown";
+      knowledgeWorkerEl.textContent = state === "unknown" ? "—" : state;
+      knowledgeWorkerEl.style.color = state === "running"
+        ? "var(--mint)"
+        : (state === "stopped" ? "var(--red)" : "var(--fg)");
+    }
+  }
+
+  function applyDiagnosticsHeader(diagnostics) {
+    if (!diagCountEl) return;
+    const totals = (diagnostics && diagnostics.totals) || {};
+    const errors = totals.error || 0;
+    const warns = totals.warn || 0;
+    diagCountEl.textContent = `${errors} err / ${warns} warn`;
+    diagCountEl.style.color = errors ? "var(--red)" : (warns ? "var(--amber)" : "var(--fg)");
   }
 
   function updateLiveView() {
@@ -390,6 +443,26 @@
     } else {
       liveViewDirty = true;
     }
+  }
+
+  // The knowledge and diagnostics panels only need repainting while visible;
+  // while hidden they stay dirty and catch up on the next tab switch.
+  function updateKnowledgeView() {
+    if (activeTab !== "agentic_knowledge") {
+      knowledgeViewDirty = true;
+      return;
+    }
+    renderKnowledgeView();
+    refreshKnowledgeDetail(false);
+  }
+
+  function updateDiagnosticsView() {
+    if (activeTab !== "diagnostics") {
+      diagnosticsViewDirty = true;
+      return;
+    }
+    renderDiagnosticsView();
+    refreshDiagnosticsDetail(false);
   }
 
   function renderFull(state) {
@@ -405,6 +478,8 @@
     renderGraph(state);
     renderSessions(state);
     updateLiveView();
+    updateKnowledgeView();
+    updateDiagnosticsView();
   }
 
   function renderDelta(delta) {
@@ -415,6 +490,8 @@
       absorbIntoReplay(delta.events);
       if (delta.raw_lines && delta.raw_lines.length) replay.pendingRaw.push(...delta.raw_lines);
       updateLiveView();
+      updateKnowledgeView();
+      updateDiagnosticsView();
       return;
     }
     if (delta.events && delta.events.length) {
@@ -428,6 +505,8 @@
     renderGraph(lastState);
     renderSessions(lastState);
     updateLiveView();
+    updateKnowledgeView();
+    updateDiagnosticsView();
   }
 
   // ------------------------------------------------------------------ replay
@@ -750,9 +829,12 @@
     const inField = target && typeof target.closest === "function"
       && target.closest("input, select, textarea");
     if (inField) return;
-    if (e.key === "1" || e.key === "2") {
-      setTab(TABS[parseInt(e.key, 10) - 1]);
-      e.preventDefault();
+    if (/^[1-9]$/.test(e.key)) {
+      const target = TABS[parseInt(e.key, 10) - 1];
+      if (target) {
+        setTab(target);
+        e.preventDefault();
+      }
       return;
     }
     if (target && typeof target.closest === "function" && target.closest("button")) return;
@@ -775,10 +857,19 @@
 
 
   // ================================================================== tabs
-  const TABS = ["live_monitor", "agentic_codex"];
+  const TABS = ["live_monitor", "agentic_codex", "agentic_knowledge", "diagnostics"];
   const TAB_SUBS = {
     live_monitor: "live monitor",
     agentic_codex: "codex routing live view",
+    agentic_knowledge: "agentic knowledge / worker",
+    diagnostics: "router diagnostics",
+  };
+  // Header chips belong to one tab each; the class is the only coupling, so a
+  // new tab needs one element in index.html and one entry here.
+  const TAB_SCOPED = {
+    "codex-only": "agentic_codex",
+    "knowledge-only": "agentic_knowledge",
+    "diagnostics-only": "diagnostics",
   };
 
   let activeTab = "live_monitor";
@@ -801,12 +892,14 @@
       if (!viewEl) continue;
       viewEl.style.display = name === tab ? (VIEW_DISPLAY[name] || "") : "none";
     }
-    const codexOnly = tab === "agentic_codex" ? "" : "none";
-    for (const el of document.querySelectorAll(".codex-only")) {
-      el.style.display = codexOnly;
+    for (const [cls, owner] of Object.entries(TAB_SCOPED)) {
+      const display = owner === tab ? "" : "none";
+      for (const el of document.querySelectorAll(`.${cls}`)) el.style.display = display;
     }
-    if (replayPill) replayPill.style.display = codexOnly;
-    if (replayBarEl) replayBarEl.style.display = codexOnly;
+    // Replay drives the routing view only.
+    const replayDisplay = tab === "agentic_codex" ? "" : "none";
+    if (replayPill) replayPill.style.display = replayDisplay;
+    if (replayBarEl) replayBarEl.style.display = replayDisplay;
   }
 
   function setTab(tab, options) {
@@ -827,6 +920,16 @@
     if (tab === "live_monitor") {
       renderLiveMonitor();
       liveViewDirty = false;
+    }
+    if (tab === "agentic_knowledge") {
+      renderKnowledgeView();
+      knowledgeViewDirty = false;
+      refreshKnowledgeDetail(true);
+    }
+    if (tab === "diagnostics") {
+      renderDiagnosticsView();
+      diagnosticsViewDirty = false;
+      refreshDiagnosticsDetail(true);
     }
     if (previousTab === "agentic_codex" && tab !== "agentic_codex" && replay.active) {
       // Replay drives the routing view only; leaving it returns to live.
@@ -1066,6 +1169,397 @@
       hostDetailEl.style.display = monitorDetailToggle.checked ? "" : "none";
     });
   }
+
+  // ================================================================= knowledge
+  // agentic_knowledge tab. Compact counters arrive with every snapshot/delta;
+  // the recent-line feeds (knowledge events, failures, maintenance) are pulled
+  // from GET /api/knowledge only while the tab is on screen.
+  const KNOWLEDGE_FETCH_MS = 2500;
+  let knowledgeViewDirty = false;
+  let knowledgeDetail = null;
+  let lastKnowledgeFetch = 0;
+
+  const KN_FAILURE_KINDS = new Set([
+    "failure", "parse_failed", "search_failed", "reask_failed", "index_drop",
+    "upload_failed", "entry_failed", "worker_read_failed", "publish_incomplete",
+  ]);
+  const KN_LEVEL_ORDER = { error: 0, warn: 1, info: 2, debug: 3 };
+
+  function statTile(label, value, cls) {
+    return `<div class="stat-tile ${cls || ""}"><div class="stat-value">${esc(String(value))}</div>`
+      + `<div class="stat-label">${esc(label)}</div></div>`;
+  }
+
+  function chipRow(pairs) {
+    const items = pairs.filter((item) => item && item[1] !== null && item[1] !== undefined && item[1] !== "");
+    if (!items.length) return `<div class="muted" style="font-size:11px">—</div>`;
+    return `<div class="chip-row">` + items.map(([label, value, cls]) =>
+      `<span class="chip ${cls || ""}"><b>${esc(String(value))}</b> ${esc(label)}</span>`).join("") + `</div>`;
+  }
+
+  function wiringChips(summary) {
+    const parts = String(summary || "").split(/,\s(?=\w+=)/).filter(Boolean);
+    if (!parts.length) return "";
+    return `<div class="chip-row">` + parts.map((part) => {
+      const idx = part.indexOf("=");
+      const key = idx > 0 ? part.slice(0, idx) : part;
+      const value = idx > 0 ? part.slice(idx + 1) : "";
+      const bad = /OFF|NOT configured|False/i.test(value);
+      const good = /True|configured|on\b/i.test(value) && !bad;
+      return `<span class="chip ${bad ? "chip-bad" : good ? "chip-good" : ""}" title="${esc(part)}">`
+        + `<span class="chip-k">${esc(key)}</span> ${esc(value)}</span>`;
+    }).join("") + `</div>`;
+  }
+
+  function renderKnowledgeWiring(knowledge) {
+    if (!knWiringEl) return;
+    const wiring = knowledge && knowledge.wiring;
+    if (!wiring) {
+      knWiringEl.innerHTML = `<div class="muted" style="padding:4px 2px">brak linii `
+        + `<span class="mono">agentic knowledge wired</span> — plugin nie byl zaladowany `
+        + `lub log nie obejmuje startu procesu</div>`;
+      return;
+    }
+    knWiringEl.innerHTML = wiringChips(wiring.summary)
+      + `<div class="muted" style="font-size:11px;margin-top:6px">${esc(shortTs(wiring.ts))}</div>`;
+  }
+
+  function renderKnowledgeMining(knowledge) {
+    if (!knMiningEl) return;
+    const plugin = (knowledge && knowledge.plugin) || {};
+    const kinds = plugin.kinds || {};
+    const kindPairs = Object.entries(kinds).filter(([, n]) => n > 0);
+    const publish = plugin.publish || {};
+    knMiningEl.innerHTML = `
+      <div class="stat-row">
+        ${statTile("requesty", plugin.requests || 0)}
+        ${statTile("wydobyte", plugin.mined_events || 0, plugin.mined_events ? "ok" : "")}
+        ${statTile("linie mining", plugin.mined_lines || 0)}
+        ${statTile("parse fail", plugin.parse_failures || 0, plugin.parse_failures ? "bad" : "")}
+      </div>
+      <div class="section-label">rodzaje dokumentow</div>
+      ${kindPairs.length ? `<div class="chip-row">` + kindPairs.map(([kind, n]) =>
+        `<span class="chip chip-good"><b>${n}</b> ${esc(kind)}</span>`).join("") + `</div>`
+        : `<div class="muted" style="font-size:11px">nic nie wydobeda (mining nie zwrocil zaden dokument)</div>`}
+      <div class="section-label">publikacja / zapis</div>
+      ${chipRow([
+        ["published", publish.published, publish.published ? "chip-good" : ""],
+        ["dedup", publish.deduplicated, ""],
+        ["failed", publish.failed, publish.failed ? "chip-bad" : ""],
+        ["write skipped", plugin.write_skips, plugin.write_skips ? "chip-warn" : ""],
+        ["budget skips", plugin.budget_skips, plugin.budget_skips ? "chip-warn" : ""],
+      ])}
+    `;
+  }
+
+  function renderKnowledgeSearch(knowledge) {
+    if (!knSearchEl) return;
+    const searches = (knowledge && knowledge.searches) || {};
+    const asked = searches.asked || 0;
+    const answered = searches.answered || 0;
+    const failed = searches.failed || 0;
+    const measured = answered + failed;
+    const msTotal = knowledge ? knowledge.search_ms_total || 0 : 0;
+    knSearchEl.innerHTML = `
+      <div class="stat-row">
+        ${statTile("answered", answered, answered ? "ok" : "")}
+        ${statTile("memo", searches.memo || 0)}
+        ${statTile("puste", searches.empty || 0)}
+        ${statTile("failed", failed, failed ? "bad" : "")}
+      </div>
+      ${chipRow([
+        ["asked", asked, ""],
+        ["hits lacznie", knowledge ? knowledge.search_hits_total || 0 : 0, ""],
+        ["sredni czas", measured ? `${(msTotal / measured).toFixed(0)} ms` : "—", ""],
+        ["re-ask rerank", searches.reask_rerank || 0, ""],
+      ])}
+      <div class="muted" style="font-size:11px;margin-top:6px">
+        memo = odpowiedz z pamieci procesu (silnik nie pytany); puste = kolekcja jeszcze pusta
+      </div>
+    `;
+  }
+
+  function renderKnowledgeWorker(knowledge) {
+    if (!knWorkerEl) return;
+    const worker = (knowledge && knowledge.worker) || {};
+    const state = worker.state || "unknown";
+    const pending = worker.pending;
+    knWorkerEl.innerHTML = `
+      <div class="kv-row"><span class="k">stan</span>
+        <span>${statusPill(state === "running" ? "up" : state === "stopped" ? "down" : "unknown", false)}
+        <span class="muted" style="font-size:11px">${esc(worker.last_idle_ts ? shortTs(worker.last_idle_ts) : "")}</span></span></div>
+      <div class="kv-row"><span class="k">group</span><span class="mono">${esc(worker.group || "—")}</span></div>
+      <div class="kv-row"><span class="k">consumer</span><span class="mono">${esc(worker.consumer || "—")}</span></div>
+      <div class="kv-row"><span class="k">stream</span><span class="mono">${esc(worker.stream || "—")}</span></div>
+      <div class="stat-row">
+        ${statTile("indexed", worker.indexed || 0, worker.indexed ? "ok" : "")}
+        ${statTile("dropped", worker.dropped || 0, worker.dropped ? "bad" : "")}
+        ${statTile("pending", pending == null ? "—" : pending, pending ? "warn" : "")}
+        ${statTile("batches", worker.batches || 0)}
+      </div>
+      ${chipRow([
+        ["najstarszy (s)", worker.oldest_age_s == null ? "—" : worker.oldest_age_s, ""],
+        ["sredni batch", worker.avg_batch_s == null ? "—" : `${worker.avg_batch_s}s`, ""],
+        ["wejscia", worker.entry_seen || 0, ""],
+        ["pominiete (wersja)", worker.entry_skipped || 0, ""],
+        ["index retry", worker.index_retries || 0, worker.index_retries ? "chip-warn" : ""],
+        ["index dropped", worker.index_drops || 0, worker.index_drops ? "chip-bad" : ""],
+        ["upload failed", worker.uploads_failed || 0, worker.uploads_failed ? "chip-bad" : ""],
+      ])}
+      <div class="muted" style="font-size:11px;margin-top:6px">
+        worker = osobny proces (llm-router-agentic-kb-worker); "unknown" = jego logi nie trafia do tego pliku
+      </div>
+    `;
+  }
+
+  function renderKnowledgeScopes(knowledge) {
+    if (!knScopesEl) return;
+    const scopes = (knowledge && knowledge.scopes) || [];
+    const collections = (knowledge && knowledge.collections) || [];
+    if (!scopes.length && !collections.length) {
+      knScopesEl.innerHTML = `<div class="muted" style="padding:4px 2px">brak scope'ow ani kolekcji w logach</div>`;
+      return;
+    }
+    const scopeRows = scopes.map((scope) => `
+      <tr>
+        <td class="mono" title="${esc(scope.scope)}">${esc(scope.scope)}</td>
+        <td class="num">${scope.requests}</td>
+        <td class="num">${scope.mined_events}</td>
+        <td>${esc(Object.entries(scope.kinds || {}).map(([k, n]) => `${k}:${n}`).join(" ") || "—")}</td>
+      </tr>`).join("");
+    const colRows = collections.map((col) => `
+      <tr>
+        <td class="mono" title="${esc(col.collection)}">${esc(col.collection)}</td>
+        <td class="num">${col.asked}</td>
+        <td class="num">${col.answered}</td>
+        <td class="num">${col.memo}</td>
+        <td class="num ${col.failed ? "txt-bad" : ""}">${col.failed}</td>
+        <td class="num">${col.hits}</td>
+        <td class="num">${col.avg_ms == null ? "—" : `${col.avg_ms} ms`}</td>
+      </tr>`).join("");
+    knScopesEl.innerHTML = `
+      ${scopeRows ? `<div class="section-label">repozytoria (scope)</div>
+      <table class="mini-table"><thead><tr><th>scope</th><th>req</th><th>mined</th><th>rodzaje</th></tr></thead>
+      <tbody>${scopeRows}</tbody></table>` : ""}
+      ${colRows ? `<div class="section-label">kolekcje silnika</div>
+      <table class="mini-table"><thead><tr><th>kolekcja</th><th>asked</th><th>ans</th><th>memo</th><th>fail</th><th>hits</th><th>sredni</th></tr></thead>
+      <tbody>${colRows}</tbody></table>` : ""}
+    `;
+  }
+
+  function knowledgeFeedItems(knowledge) {
+    const detail = knowledgeDetail || {};
+    const source = (detail.recent && detail.recent.length ? detail.recent
+      : (knowledge && knowledge.recent) || []).slice();
+    const failuresOnly = knFailuresOnly ? knFailuresOnly.checked : false;
+    const items = failuresOnly
+      ? source.filter((item) => KN_FAILURE_KINDS.has(item.kind) || item.level === "error" || item.level === "warn")
+      : source;
+    return items.sort((a, b) => (a.ts < b.ts ? 1 : a.ts > b.ts ? -1 : 0));
+  }
+
+  function renderKnowledgeFeed(knowledge) {
+    if (!knFeedEl) return;
+    const items = knowledgeFeedItems(knowledge);
+    if (!items.length) {
+      knFeedEl.innerHTML = `<div class="muted" style="padding:4px 2px">brak linii warstwy wiedzy w tym logu</div>`;
+      if (knFeedNoteEl) knFeedNoteEl.textContent = "";
+      return;
+    }
+    knFeedEl.innerHTML = items.slice(0, 300).map((item) => `
+      <div class="feed-row lv-${esc(item.level || "info")}">
+        <span class="feed-ts">${esc(shortTs(item.ts))}</span>
+        <span class="feed-kind">${esc(item.kind)}</span>
+        <span class="feed-msg">${esc(item.message || "")}</span>
+      </div>`).join("");
+    if (knFeedNoteEl) {
+      const totals = (knowledge && knowledge.totals) || {};
+      knFeedNoteEl.textContent = `${items.length} linii`
+        + (totals.failures ? ` · ${totals.failures} bledow` : "")
+        + (knowledgeDetail ? "" : " (podsumowanie)");
+    }
+  }
+
+  function renderKnowledgeView() {
+    const knowledge = (lastState && lastState.knowledge) || null;
+    renderKnowledgeWiring(knowledge);
+    renderKnowledgeMining(knowledge);
+    renderKnowledgeSearch(knowledge);
+    renderKnowledgeWorker(knowledge);
+    renderKnowledgeScopes(knowledge);
+    renderKnowledgeFeed(knowledge);
+  }
+
+  function refreshKnowledgeDetail(force) {
+    if (activeTab !== "agentic_knowledge") return;
+    const now = Date.now();
+    if (!force && now - lastKnowledgeFetch < KNOWLEDGE_FETCH_MS) return;
+    lastKnowledgeFetch = now;
+    fetch("/api/knowledge", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body) => {
+        if (!body) return;
+        knowledgeDetail = body;
+        renderKnowledgeFeed((lastState && lastState.knowledge) || body);
+      })
+      .catch(() => { /* keep the compact view */ });
+  }
+
+  if (knFailuresOnly) knFailuresOnly.addEventListener("change", () => renderKnowledgeFeed((lastState && lastState.knowledge) || null));
+
+  // =============================================================== diagnostics
+  // diagnostics tab: everything the router logs about itself going wrong.
+  const DIAG_FETCH_MS = 2500;
+  let diagnosticsViewDirty = false;
+  let diagnosticsDetail = null;
+  let lastDiagnosticsFetch = 0;
+
+  function levelPill(level) {
+    const cls = level === "error" ? "st-down" : level === "warn" ? "st-warn" : "st-unknown";
+    const label = level === "warn" ? "warn" : (level || "info");
+    return `<span class="status-pill ${cls}">${esc(label)}</span>`;
+  }
+
+  function renderDiagSubsystems(diagnostics) {
+    if (!diagSubsystemsEl) return;
+    const items = (diagnostics && diagnostics.subsystems) || [];
+    if (!items.length) {
+      diagSubsystemsEl.innerHTML = `<div class="muted" style="padding:4px 2px">brak zdarzen diagnostycznych w tym logu</div>`;
+      return;
+    }
+    diagSubsystemsEl.innerHTML = items.map((item) => {
+      const last = item.last || {};
+      const kinds = Object.entries(item.kinds || {}).sort((a, b) => b[1] - a[1]);
+      return `
+        <article class="diag-card ${item.error ? "has-error" : item.warn ? "has-warn" : ""}">
+          <div class="diag-card-head">
+            <div class="diag-title">${esc(item.title)}</div>
+            <div class="diag-count">${item.count}</div>
+          </div>
+          <div class="chip-row">
+            ${item.error ? `<span class="chip chip-bad"><b>${item.error}</b> error</span>` : ""}
+            ${item.warn ? `<span class="chip chip-warn"><b>${item.warn}</b> warn</span>` : ""}
+            ${kinds.map(([kind, n]) => `<span class="chip"><b>${n}</b> ${esc(kind)}</span>`).join("")}
+          </div>
+          ${last.message ? `<div class="diag-last" title="${esc(last.message)}">
+            <span class="muted">${esc(shortTs(last.ts))}</span> ${esc(last.message)}</div>` : ""}
+        </article>`;
+    }).join("");
+  }
+
+  function renderDiagServices(diagnostics) {
+    if (!diagServicesEl) return;
+    const services = (diagnostics && diagnostics.services) || {};
+    const hosts = services.hosts || [];
+    const thread = services.thread || "unknown";
+    const threadNote = thread === "started" ? "monitor wlaczony"
+      : thread === "stopped" ? "monitor zatrzymany" : "brak linii startu monitora";
+    if (!hosts.length) {
+      diagServicesEl.innerHTML = `<div class="muted" style="padding:4px 2px">
+        ${threadNote} — hosty guardraili/maskerow nie byly sondowane (lub log nie ma linii <span class="mono">services-monitor.status</span>)</div>`;
+      return;
+    }
+    diagServicesEl.innerHTML = `<div class="muted" style="font-size:11px;margin-bottom:6px">${esc(threadNote)}</div>`
+      + hosts.map((host) => `
+        <div class="diag-host">
+          <div class="diag-host-head">
+            <span class="mono diag-host-name" title="${esc(host.host)}">${esc(host.host)}</span>
+            ${statusPill(host.status, false)}
+          </div>
+          ${chipRow([
+            ["dostepnosc", fmtPct(host.availability_pct), ""],
+            ["ok", host.available, host.available ? "chip-good" : ""],
+            ["unreachable", host.unreachable, host.unreachable ? "chip-bad" : ""],
+            ["sondy", host.probes, ""],
+          ])}
+          ${host.last_error ? `<div class="diag-last txt-bad" title="${esc(host.last_error)}">${esc(host.last_error)}</div>` : ""}
+        </div>`).join("");
+  }
+
+  function renderDiagStartup(diagnostics) {
+    if (!diagStartupEl) return;
+    const lb = (diagnostics && diagnostics.load_balancing) || {};
+    const auth = (diagnostics && diagnostics.auth) || {};
+    const keepAlive = (diagnostics && diagnostics.keep_alive) || {};
+    const startup = (diagnostics && diagnostics.startup) || [];
+    diagStartupEl.innerHTML = `
+      <div class="kv-row"><span class="k">strategia LB</span><span class="mono">${esc(lb.strategy || "—")}</span></div>
+      ${chipRow(Object.entries(lb.slot_warnings || {}).map(([kind, n]) =>
+        [kind, n, kind === "lb_strategy" ? "" : "chip-warn"]))}
+      <div class="section-label">auth</div>
+      ${chipRow([
+        ["ok", auth.ok, ""],
+        ["invalid key", auth.invalid_key, auth.invalid_key ? "chip-bad" : ""],
+        ["denied", auth.denied, auth.denied ? "chip-bad" : ""],
+        ["query string", auth.query_string, auth.query_string ? "chip-warn" : ""],
+      ])}
+      <div class="section-label">keep-alive</div>
+      ${chipRow([
+        ["sent", keepAlive.sent, ""],
+        ["request failed", keepAlive.request_failed, keepAlive.request_failed ? "chip-bad" : ""],
+        ["brak providera", keepAlive.provider_not_found, keepAlive.provider_not_found ? "chip-bad" : ""],
+        ["zly api_type", keepAlive.unsupported_api_type, keepAlive.unsupported_api_type ? "chip-warn" : ""],
+      ])}
+      <div class="section-label">start serwera</div>
+      ${startup.length ? startup.map((item) => `
+        <div class="feed-row lv-info">
+          <span class="feed-ts">${esc(shortTs(item.ts))}</span>
+          <span class="feed-kind">${esc(item.what)}</span>
+          <span class="feed-msg">${esc(item.text)}</span>
+        </div>`).join("")
+        : `<div class="muted" style="font-size:11px">brak linii startu (log zaczyna sie pozniej)</div>`}
+    `;
+  }
+
+  function renderDiagFeed(diagnostics) {
+    if (!diagFeedEl) return;
+    const source = diagnosticsDetail && diagnosticsDetail.incidents
+      ? diagnosticsDetail.incidents : (diagnostics && diagnostics.incidents) || [];
+    const errorsOnly = diagErrorsOnly ? diagErrorsOnly.checked : false;
+    const items = errorsOnly ? source.filter((item) => item.level === "error") : source;
+    if (!items.length) {
+      diagFeedEl.innerHTML = `<div class="muted" style="padding:4px 2px">brak incydentow — log czysty</div>`;
+      if (diagFeedNoteEl) diagFeedNoteEl.textContent = "";
+      return;
+    }
+    diagFeedEl.innerHTML = items.slice(0, 300).map((item) => `
+      <div class="feed-row lv-${esc(item.level || "info")}">
+        <span class="feed-ts">${esc(shortTs(item.ts))}</span>
+        ${levelPill(item.level)}
+        <span class="feed-kind">${esc(item.subsystem)}/${esc(item.kind)}</span>
+        <span class="feed-msg">${esc(item.message || "")}</span>
+      </div>`).join("");
+    if (diagFeedNoteEl) {
+      const totals = (diagnostics && diagnostics.totals) || {};
+      diagFeedNoteEl.textContent = `${items.length} shown`
+        + ` · ${totals.warn || 0} warn · ${totals.error || 0} error`;
+    }
+  }
+
+  function renderDiagnosticsView() {
+    const diagnostics = (lastState && lastState.diagnostics) || null;
+    renderDiagSubsystems(diagnostics);
+    renderDiagServices(diagnostics);
+    renderDiagStartup(diagnostics);
+    renderDiagFeed(diagnostics);
+  }
+
+  function refreshDiagnosticsDetail(force) {
+    if (activeTab !== "diagnostics") return;
+    const now = Date.now();
+    if (!force && now - lastDiagnosticsFetch < DIAG_FETCH_MS) return;
+    lastDiagnosticsFetch = now;
+    fetch("/api/diagnostics", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body) => {
+        if (!body) return;
+        diagnosticsDetail = body;
+        renderDiagFeed((lastState && lastState.diagnostics) || body);
+      })
+      .catch(() => { /* keep the compact view */ });
+  }
+
+  if (diagErrorsOnly) diagErrorsOnly.addEventListener("change", () => renderDiagFeed((lastState && lastState.diagnostics) || null));
 
   // ---------------------------------------------------------------- streaming
   function setLive(ok) {

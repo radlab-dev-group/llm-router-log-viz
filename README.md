@@ -3,8 +3,9 @@
 A small, local dashboard that visualises **Codex routing decisions live** from
 `llm-router` logs.
 
-It tails a router log file and shows two views, switchable from the tab bar
-(`live_monitor` first — `1`/`2` on the keyboard or click; the choice is remembered):
+It tails a router log file and shows four views, switchable from the tab bar
+(`live_monitor` first — `1`–`4` on the keyboard or click; the choice is
+remembered):
 
 - **live_monitor** — backend host availability from the provider monitor:
   per-model availability (`MONITORED MODELS`), per-host health cards with
@@ -22,6 +23,14 @@ It tails a router log file and shows two views, switchable from the tab bar
     and aggregate counters
   - SESSIONS – a session strip; an idle period longer than `--session-gap` opens a new session
   - REPLAY BAR – bottom bar for step-by-step playback of the decision history (see below)
+- **agentic_knowledge** — the `agentic knowledge` layer of
+  `llm-router-plugins`: plugin wiring, mining/publish counters, engine search
+  stats and the indexing worker.
+- **diagnostics** — everything else the log says about trouble: model
+  fallbacks, provider retries, LLM services monitor, load-balancer worker
+  slots, auth failures, keep-alive probe errors and server startup.
+
+Per-tab details: [Tabs](#tabs).
 
 ## Host availability view (live_monitor)
 
@@ -57,6 +66,69 @@ Two HTTP endpoints carry this data:
 
 The dashboard reads routing **decisions from logs**. It does not expose anything about the
 model's internal state.
+
+## Tabs
+
+The tab bar switches between four views (`1`–`4` on the keyboard or click; the
+choice is kept in the URL hash and `localStorage`, `#/live_monitor` is the
+default):
+
+### agentic_knowledge
+
+The `agentic knowledge` layer of `llm-router-plugins`
+(`utils/knowledge/agentic_knowledge`) — mining episodes from agent traffic,
+publishing them to a Redis stream and indexing them through a separate worker.
+The tab reads its log lines into three independent views:
+
+- **PLUGIN WIRING** — the `agentic knowledge wired: adapters=[...],
+  engine=..., write=..., phase_rules=...` line (one per process): whether the
+  layer loaded at all and is allowed to write.
+- **REQUEST PATH / MINING** — `agentic knowledge request/mined`, `write
+  skipped`, `publish incomplete`, `read budget` lines: request count, mined
+  events by document kind (`recipe`, `deadend`, `playbook`, `task_solution`,
+  `tool_recipe`, `session_archive`, `doc`), publish published/deduplicated/
+  failed, parse and read-budget failures.
+- **KNOWLEDGE SEARCH** — the SSE read path: `knowledge search
+  asked/answered/from memo/failed`; per-collection asked/answered/memo/empty/
+  failed counts, hits and average latency.
+- **WORKER / INDEXING** — the separate `llm-router-agentic-kb-worker` process:
+  `knowledge worker started/stopped/idle` (the idle heartbeat carries the
+  pending backlog), `knowledge batch`, per-entry indexing (`knowledge entry
+  ...`), index retries/drops, maintenance (superseded/retention/docs retired/
+  cache cleared). Worker state also shows in the header chip.
+- **SCOPES / COLLECTIONS** — per-repository (scope) request and mined-kind
+  counters and per-engine-collection search stats.
+- **KNOWLEDGE FEED** — the recent parsed lines (a "only errors" filter keeps
+  the failure lines). The full feed is fetched from `GET /api/knowledge` while
+  the tab is visible; the SSE snapshot carries compact counters.
+
+### diagnostics
+
+"Everything else the log says about trouble", grouped per subsystem:
+
+- **Fallbacki modeli** — `No available provider for model 'x' ... falling back
+  to model 'y'`, `No provider available for model ... (fallback chain: ...)`,
+  smaller-context fallback warnings.
+- **Provider / retries** — `Provider x responded with 503. Retrying 1/3`,
+  urllib3 `Retrying (Retry(...)) after connection broken by ...`, `Provider
+  request failed: HTTP 500 — ...`.
+- **LLM services monitor** — `[services-monitor.status] host ... is
+  available/unreachable` (guardrail/masker health checks) with per-host
+  availability.
+- **Load balancing / worker slots** — the active strategy (`[Load balancing]
+  Strategy ...`) plus `first_available_optim_nworkers` warnings: stale slots,
+  failed renewals/acquisitions/releases.
+- **Auth** — `Authentication failed: invalid key`, `Authorization failed`,
+  `api_key in query string rejected`, `Auth OK` counts.
+- **Keep-alive** — probe errors: `request failed`, `provider not found`,
+  `unsupported api_type` (the same lines the live monitor consumes, surfaced
+  here as incidents).
+- **Pluginy** — `<Guardrail> failed to process payload: ...`.
+- **Start serwera** — `Gunicorn configuration: ...`, `Starting Waitress
+  server ...`, `[AUTH] Authentication is ENABLED`.
+
+The incident feed (newest first, "errors only" filter) is fetched from
+`GET /api/diagnostics` while the tab is visible.
 
 ## Requirements
 
@@ -140,7 +212,8 @@ non-empty and every `from -> to` edge is present. Flags: `-o PATH`, `--gap S`
 (seconds between decisions), `--sessions N` (split the walk into N sessions).
 `tests/test_full_graph_log.py` pins the coverage (all nodes > 0, all 64 edges).
 
-## Supported log format## Supported log format
+## Supported log format
+
 
 The parser follows the format emitted by `llm-router-plugins`
 (`agentic_routing/codex/plugin.py`) and `llm-router`:
@@ -207,6 +280,8 @@ previous one.
 | `GET /api/state` | Full snapshot: events, raw lines, requests, sessions, graph and counters, compact host view, plus a cursor |
 | `GET /api/hosts` | Full host availability view (per-host detail) |
 | `GET /api/events?after=<seq>&limit=<n>` | Retained routing decisions, oldest first (enriched with `host`/`status`/`duration_ms`, `seq`, `session`), for replay; `after` pages forward, `limit` caps page size |
+| `GET /api/knowledge` | Full agentic-knowledge view: recent feeds, worker entries, maintenance and failures |
+| `GET /api/diagnostics` | Full diagnostics view: the whole incident feed and per-host service detail |
 | `GET /api/stream` | Server-Sent Events: one `full` event, then `delta` events carrying only new lines and recomputed aggregates |
 
 The frontend uses `EventSource` and appends only new lines; if `EventSource` is
@@ -233,6 +308,8 @@ llm-router-log-viz/
     parser.py               # parse `Codex routing:` lines
     events.py               # correlate POST / decision / provider / Response
     hosts.py                # provider-monitor -> host availability (live_monitor)
+    knowledge.py            # agentic-knowledge lines -> plugin/search/worker views
+    diagnostics.py          # fallbacks/retries/services/LB/auth -> diagnostics view
     state.py                # sessions, counters, per-session transitions
     watcher.py              # tail / follow the log file
     server.py               # FastAPI app, HTTP API, SSE, static frontend
@@ -246,6 +323,8 @@ llm-router-log-viz/
     test_watcher.py
     test_events.py
     test_hosts.py           # host availability parsing/aggregation
+    test_knowledge.py       # agentic-knowledge parsing/aggregation
+    test_diagnostics.py     # diagnostics parsing/aggregation
     test_sessions.py
     test_server_api.py
     test_full_graph_log.py  # pins the full transition-graph fixture coverage
@@ -265,3 +344,4 @@ With the development extra installed (`pip install -e .[dev]`), plain `pytest -q
 ## License
 
 MIT — see [LICENSE](LICENSE). Part of the `llm-router` / `llm-router-plugins` ecosystem.
+

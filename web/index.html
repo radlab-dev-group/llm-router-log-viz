@@ -6,7 +6,7 @@
   <title>LLM Router Log Viz</title>
   <!-- ?v= escapes the pre-tabs copies browsers still consider fresh; the
        server answers UI assets with Cache-Control: no-cache from now on. -->
-  <link rel="stylesheet" href="/style.css?v=ui-tabs" />
+  <link rel="stylesheet" href="/style.css?v=ui-panels" />
 </head>
 <body>
   <header class="topbar">
@@ -18,6 +18,8 @@
     <nav class="tabs" id="tabs" aria-label="zakładki">
       <button type="button" class="tab" data-tab="live_monitor">live_monitor</button>
       <button type="button" class="tab" data-tab="agentic_codex">agentic_codex</button>
+      <button type="button" class="tab" data-tab="agentic_knowledge">agentic_knowledge</button>
+      <button type="button" class="tab" data-tab="diagnostics">diagnostics</button>
     </nav>
     <div class="status-row">
       <button type="button" class="pill pill-btn" id="replay-pill" title="Odtwarzanie historyczne krok po kroku (R)"><span class="dot"></span><span id="replay-text">REPLAY OFF</span></button>
@@ -25,6 +27,9 @@
       <div class="meta" id="log-meta">log: <span id="log-path" class="mono">—</span></div>
       <div class="meta" id="host-meta">hosty: <span id="host-count" class="mono">—</span></div>
       <div class="meta" id="down-meta">down: <span id="down-count" class="mono">—</span></div>
+      <div class="meta knowledge-only" id="kn-meta">knowledge: <span id="knowledge-count" class="mono">—</span></div>
+      <div class="meta knowledge-only" id="kn-worker-meta">worker: <span id="knowledge-worker" class="mono">—</span></div>
+      <div class="meta diagnostics-only" id="diag-meta">incidenty: <span id="diag-count" class="mono">—</span></div>
       <div class="meta codex-only" id="events-meta">events: <span id="event-count" class="mono">0</span></div>
       <div class="meta codex-only" id="last-meta">last: <span id="last-mode" class="mono">—</span></div>
       <div class="meta codex-only" id="req-meta">req: <span id="req-count" class="mono">0</span></div>
@@ -147,6 +152,129 @@
     </div>
   </div>
 
+  <!-- ====================================================== agentic_knowledge -->
+  <main id="view-agentic_knowledge" class="knowledge-view">
+    <section class="panel panel-kn">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">PLUGIN WIRING</div>
+          <div class="panel-sub">agentic knowledge wired: — jedna linia na proces routera</div>
+        </div>
+      </div>
+      <div class="kn-wiring" id="kn-wiring"></div>
+    </section>
+
+    <div class="kn-grid">
+      <section class="panel panel-kn">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">REQUEST PATH / MINING</div>
+            <div class="panel-sub">requesty pluginu i wydobęte dokumenty</div>
+          </div>
+        </div>
+        <div class="kn-body" id="kn-mining"></div>
+      </section>
+
+      <section class="panel panel-kn">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">KNOWLEDGE SEARCH</div>
+            <div class="panel-sub">odczyty z silnika (SSE) na ścieżce zapytania</div>
+          </div>
+        </div>
+        <div class="kn-body" id="kn-search"></div>
+      </section>
+
+      <section class="panel panel-kn">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">WORKER / INDEXING</div>
+            <div class="panel-sub">osobny proces: stream → indeks</div>
+          </div>
+        </div>
+        <div class="kn-body" id="kn-worker"></div>
+      </section>
+
+      <section class="panel panel-kn">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">SCOPES / COLLECTIONS</div>
+            <div class="panel-sub">repozytoria i kolekcje silnika</div>
+          </div>
+        </div>
+        <div class="kn-body" id="kn-scopes"></div>
+      </section>
+
+      <section class="panel panel-kn panel-kn-feed">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">KNOWLEDGE FEED</div>
+            <div class="panel-sub">ostatnie linie warstwy wiedzy</div>
+          </div>
+          <div class="panel-actions">
+            <label class="toggle"><input type="checkbox" id="kn-failures-only" /> tylko błędy</label>
+            <span class="muted" id="kn-feed-note"></span>
+          </div>
+        </div>
+        <div class="terminal kn-terminal" id="kn-feed"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ============================================================ diagnostics -->
+  <main id="view-diagnostics" class="diagnostics-view">
+    <section class="panel panel-diag">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">SUBSYSTEMS</div>
+          <div class="panel-sub">liczniki per podsystem — fallbacki, retries, LB, auth, keep-alive</div>
+        </div>
+        <div class="panel-actions">
+          <span class="legend-item"><span class="sw sw-red"></span>error</span>
+          <span class="legend-item"><span class="sw sw-amber"></span>warn</span>
+          <span class="legend-item"><span class="sw sw-line"></span>info</span>
+        </div>
+      </div>
+      <div class="diag-grid" id="diag-subsystems"></div>
+    </section>
+
+    <div class="diag-columns">
+      <section class="panel panel-diag">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">LLM SERVICES MONITOR</div>
+            <div class="panel-sub">health check guardraili / maskerów</div>
+          </div>
+        </div>
+        <div class="diag-body" id="diag-services"></div>
+      </section>
+
+      <section class="panel panel-diag">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">ROUTER CONFIG / STARTUP</div>
+            <div class="panel-sub">strategia LB i start serwera</div>
+          </div>
+        </div>
+        <div class="diag-body" id="diag-startup"></div>
+      </section>
+    </div>
+
+    <section class="panel panel-diag">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">INCIDENT FEED</div>
+          <div class="panel-sub">warningi i błędy wylistowane w logu (najnowsze na górze)</div>
+        </div>
+        <div class="panel-actions">
+          <label class="toggle"><input type="checkbox" id="diag-errors-only" /> tylko error</label>
+          <span class="muted" id="diag-feed-note"></span>
+        </div>
+      </div>
+      <div class="terminal diag-terminal" id="diag-feed"></div>
+    </section>
+  </main>
+
   <footer class="footer">
     <span>llm-router-log-viz</span>
     <span class="muted">wizualizacja decyzji routingu z logów — nie wewnętrzny stan modelu</span>
@@ -183,6 +311,6 @@
     </button>
   </div>
 
-  <script src="/app.js?v=ui-tabs"></script>
+  <script src="/app.js?v=ui-panels"></script>
 </body>
 </html>

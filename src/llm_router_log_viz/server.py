@@ -184,6 +184,24 @@ class AppContext:
         snap["log_path"] = self.log_path
         return snap
 
+    def knowledge(self) -> Dict:
+        """Full agentic-knowledge detail (feeds, entries, failures).
+
+        Mirrors :meth:`hosts`: the SSE payload keeps the compact counters, this
+        endpoint carries the recent-line feeds the knowledge tab renders.
+        """
+        with self.lock:
+            snap = self.state.knowledge.snapshot()
+        snap["log_path"] = self.log_path
+        return snap
+
+    def diagnostics(self) -> Dict:
+        """Full diagnostics view (incident feed, services detail)."""
+        with self.lock:
+            snap = self.state.diagnostics.snapshot()
+        snap["log_path"] = self.log_path
+        return snap
+
     def snapshot(self) -> Dict:
         with self.lock:
             snap = self.state.snapshot()
@@ -256,6 +274,14 @@ def create_app(
     @app.get("/api/hosts")
     async def hosts():
         return ctx.hosts()
+
+    @app.get("/api/knowledge")
+    async def knowledge():
+        return ctx.knowledge()
+
+    @app.get("/api/diagnostics")
+    async def diagnostics():
+        return ctx.diagnostics()
 
     @app.get("/api/events")
     async def events(

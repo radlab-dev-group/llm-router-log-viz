@@ -4,7 +4,9 @@ from collections import Counter, deque
 from typing import Dict, List, Optional
 
 from .events import RouterEventLog, parse_ts_epoch
+from .diagnostics import DiagnosticsRegistry
 from .hosts import STALE_AFTER_S, HostRegistry
+from .knowledge import KnowledgeRegistry
 from .parser import KNOWN_MODES, RoutingEvent
 
 MAX_RAW_LINES = 400
@@ -46,6 +48,10 @@ class DashboardState:
         self._last_routing_epoch: Optional[float] = None
         self._event_by_line: Dict[int, dict] = {}
         self.hosts = HostRegistry(stale_after_s=stale_after_s)
+        # Two more readers of the same stream: the knowledge layer's own
+        # telemetry and the "everything else that goes wrong" diagnostics.
+        self.knowledge = KnowledgeRegistry()
+        self.diagnostics = DiagnosticsRegistry()
 
     # ----------------------------------------------------------------- raw
     def add_raw_line(self, line: str) -> None:
@@ -138,6 +144,8 @@ class DashboardState:
         single ingestion entry point for every line of the log.
         """
         self.hosts.ingest(line, line_no=line_no)
+        self.knowledge.ingest(line, line_no=line_no)
+        self.diagnostics.ingest(line, line_no=line_no)
         result = self.requests.ingest(line, line_no=line_no)
         if result is None:
             return None
@@ -221,6 +229,11 @@ class DashboardState:
             # Compact host view: the sparkline travels as a string, per-probe
             # detail stays behind GET /api/hosts.
             "hosts": self.hosts.snapshot(detailed=False),
+            # Same rule for the two new registries: the compact view travels
+            # with every snapshot/delta, full detail behind /api/knowledge and
+            # /api/diagnostics.
+            "knowledge": self.knowledge.snapshot(detailed=False),
+            "diagnostics": self.diagnostics.snapshot(detailed=False),
         }
 
     def snapshot(self) -> dict:

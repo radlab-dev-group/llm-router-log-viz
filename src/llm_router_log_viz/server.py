@@ -12,11 +12,31 @@ import uvicorn
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.responses import Response
+from starlette.types import Scope
 
+from .hosts import STALE_AFTER_S
 from .state import MAX_EVENTS, DashboardState
 from .watcher import LogWatcher
 
 SSE_KEEPALIVE_S = 15.0
+
+# The UI is edited in place and served straight from disk. Without an explicit
+# directive browsers apply *heuristic* freshness, so a freshly served
+# ``index.html`` can be paired with a cached ``app.js`` / ``style.css`` — which
+# silently breaks the tab bar (markup without its behaviour or styling).
+# ``no-cache`` means "always revalidate"; the ETag/Last-Modified already emitted
+# by ``FileResponse`` makes the revalidation a cheap 304.
+UI_CACHE_CONTROL = "no-cache"
+
+
+class RevalidatingStaticFiles(StaticFiles):
+    """Static UI files the browser always revalidates (304 when unchanged)."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers.setdefault("Cache-Control", UI_CACHE_CONTROL)
+        return response
 
 
 def find_web_dir() -> Path:
@@ -51,13 +71,18 @@ class AppContext:
         session_gap_s: float = 120.0,
         poll_interval: float = 0.5,
         max_events: int = MAX_EVENTS,
+        stale_after_s: float = STALE_AFTER_S,
     ) -> None:
         self.log_path = str(Path(log_path).resolve())
         self.follow = follow
         self.read_from_start = read_from_start
         self.session_gap_s = session_gap_s
         self.poll_interval = poll_interval
-        self.state = DashboardState(session_gap_s=session_gap_s, max_events=max_events)
+        self.state = DashboardState(
+            session_gap_s=session_gap_s,
+            max_events=max_events,
+            stale_after_s=stale_after_s,
+        )
         self.lock = threading.Lock()
         self.condition = threading.Condition(self.lock)
         self.version = 0
@@ -148,6 +173,35 @@ class AppContext:
             }
         return payload
 
+    def hosts(self) -> Dict:
+        """Full host availability detail (per-probe history, all incidents).
+
+        ``/api/state`` and the SSE stream carry the compact host view; this is
+        the on-demand deep view used by the live monitor's detail panel.
+        """
+        with self.lock:
+            snap = self.state.hosts.snapshot()
+        snap["log_path"] = self.log_path
+        return snap
+
+    def knowledge(self) -> Dict:
+        """Full agentic-knowledge detail (feeds, entries, failures).
+
+        Mirrors :meth:`hosts`: the SSE payload keeps the compact counters, this
+        endpoint carries the recent-line feeds the knowledge tab renders.
+        """
+        with self.lock:
+            snap = self.state.knowledge.snapshot()
+        snap["log_path"] = self.log_path
+        return snap
+
+    def diagnostics(self) -> Dict:
+        """Full diagnostics view (incident feed, services detail)."""
+        with self.lock:
+            snap = self.state.diagnostics.snapshot()
+        snap["log_path"] = self.log_path
+        return snap
+
     def snapshot(self) -> Dict:
         with self.lock:
             snap = self.state.snapshot()
@@ -186,6 +240,7 @@ def create_app(
     session_gap_s: float = 120.0,
     poll_interval: float = 0.5,
     max_events: int = MAX_EVENTS,
+    stale_after_s: float = STALE_AFTER_S,
 ) -> FastAPI:
     web_dir = find_web_dir()
     ctx = AppContext(
@@ -195,6 +250,7 @@ def create_app(
         session_gap_s=session_gap_s,
         poll_interval=poll_interval,
         max_events=max_events,
+        stale_after_s=stale_after_s,
     )
     app = FastAPI(title="LLM Router Log Viz")
     app.state.ctx = ctx
@@ -214,6 +270,18 @@ def create_app(
     @app.get("/api/state")
     async def state():
         return ctx.snapshot()
+
+    @app.get("/api/hosts")
+    async def hosts():
+        return ctx.hosts()
+
+    @app.get("/api/knowledge")
+    async def knowledge():
+        return ctx.knowledge()
+
+    @app.get("/api/diagnostics")
+    async def diagnostics():
+        return ctx.diagnostics()
 
     @app.get("/api/events")
     async def events(
@@ -245,9 +313,12 @@ def create_app(
 
     @app.get("/")
     async def index():
-        return FileResponse(web_dir / "index.html")
+        return FileResponse(
+            web_dir / "index.html",
+            headers={"Cache-Control": UI_CACHE_CONTROL},
+        )
 
-    app.mount("/", StaticFiles(directory=str(web_dir), html=True), name="web")
+    app.mount("/", RevalidatingStaticFiles(directory=str(web_dir), html=True), name="web")
     return app
 
 
@@ -271,6 +342,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Routing decisions kept in memory for replay (default: {MAX_EVENTS})",
     )
     p.add_argument(
+        "--probe-stale-after",
+        type=float,
+        default=STALE_AFTER_S,
+        help=(
+            "Seconds without a provider-monitor probe after which a host stops "
+            f"being reported as up/down (default: {STALE_AFTER_S})"
+        ),
+    )
+    p.add_argument(
         "--poll-interval",
         type=float,
         default=0.5,
@@ -288,6 +368,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         session_gap_s=args.session_gap,
         poll_interval=args.poll_interval,
         max_events=args.max_events,
+        stale_after_s=args.probe_stale_after,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 

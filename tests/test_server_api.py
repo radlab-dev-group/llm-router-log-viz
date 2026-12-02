@@ -13,7 +13,10 @@ ROUTING = (
     "reason=explicit_agent_mode evidence=explicit memory=disabled semantic=-"
 )
 POST = "2026-11-26 09:41:10,221 INFO [llm_router.api] POST /v1/responses model=auto_codex stream=false"
-PROVIDER = "2026-11-26 09:41:10,301 INFO [llm_router.lb] Selected provider=lab3-flash-next model=qwen/Qwen3.8-Flash-Next"
+PROVIDER = (
+    "2026-11-26 09:41:10,301 INFO [llm_router.lb] Selected provider=lab3-flash-next "
+    "model=qwen/Qwen3.8-Flash-Next"
+)
 RESPONSE = "2026-11-26 09:41:12,887 INFO [llm_router.api] Response 200 /v1/responses duration_ms=2666"
 
 
@@ -51,6 +54,18 @@ def test_index_and_static_are_served(tmp_path):
         response = client.get("/")
         assert response.status_code == 200
         assert "LLM Router Log Viz" in response.text
+
+
+def test_ui_assets_are_revalidated(tmp_path):
+    """A cached app.js/style.css under a fresh index.html breaks the tab bar."""
+    with _client(tmp_path, "") as client:
+        index = client.get("/")
+        assert index.headers["cache-control"] == "no-cache"
+        for asset in ("/style.css", "/app.js", "/style.css?v=ui-tabs"):
+            assert client.get(asset).headers["cache-control"] == "no-cache", asset
+        # The links carry a cache-buster so already-cached copies are bypassed.
+        assert 'href="/style.css?v=' in index.text
+        assert 'src="/app.js?v=' in index.text
 
 
 def test_format_sse_envelope():
@@ -171,3 +186,164 @@ def test_events_endpoint_returns_enriched_history(tmp_path):
         assert [ev["seq"] for ev in client.get("/api/events", params={"limit": 1}).json()["events"]] == [1]
         assert [ev["seq"] for ev in client.get("/api/events", params={"after": 1}).json()["events"]] == [2]
         assert client.get("/api/events", params={"after": 99}).json()["events"] == []
+
+# ---------------------------------------------------------------- host view
+HOST_PROBE = (
+    "2026-11-25 22:30:04,985 DEBUG llm_router_api.core.lb.provider_strategy_facade: "
+    "[provider-monitor.status] qwen3.8:27b-UD-Q8_K_XL-66:7000 "
+    "[http://192.168.100.66:7000/] model=qwen/Qwen3.8-27B status=true reason=ok"
+)
+HOST_DOWN = (
+    "2026-11-25 22:31:05,269 DEBUG llm_router_api.core.lb.provider_strategy_facade: "
+    "[provider-monitor.status] qwen3.8:27b-UD-Q8_K_XL-66:7000 "
+    "[http://192.168.100.66:7000/] model=qwen/Qwen3.8-27B "
+    "status=false reason=unreachable (ConnectionError)"
+)
+
+
+def _wait_hosts(client, timeout: float = 3.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        body = client.get("/api/state").json()
+        if body.get("hosts") and body["hosts"].get("totals", {}).get("hosts"):
+            return body
+        time.sleep(0.05)
+    raise AssertionError("host view did not populate in time")
+
+
+def test_state_endpoint_includes_compact_host_view(tmp_path):
+    log = tmp_path / "router.log"
+    log.write_text("\n".join([HOST_PROBE, HOST_DOWN]) + "\n", encoding="utf-8")
+    app = create_app(str(log), follow=False, read_from_start=True, poll_interval=0.05)
+    with TestClient(app) as client:
+        state = _wait_hosts(client)
+        hosts = state["hosts"]
+        assert hosts["totals"]["hosts"] == 1
+        assert hosts["totals"]["probes"] == 2
+        assert hosts["totals"]["down"] == 1
+        host = hosts["hosts"][0]
+        assert host["status"] == "down"
+        assert host["effective_status"] == "down"
+        assert host["history"] == "of"
+        assert "probes" not in host, "SSE/snapshot payload stays compact"
+        assert hosts["models"][0]["model"] == "qwen/Qwen3.8-27B"
+        assert hosts["models"][0]["down"] == 1
+
+
+def test_hosts_endpoint_returns_full_probe_detail(tmp_path):
+    log = tmp_path / "router.log"
+    log.write_text("\n".join([HOST_PROBE, HOST_DOWN]) + "\n", encoding="utf-8")
+    app = create_app(str(log), follow=False, read_from_start=True, poll_interval=0.05)
+    with TestClient(app) as client:
+        _wait_hosts(client)
+        body = client.get("/api/hosts").json()
+        assert body["totals"]["hosts"] == 1
+        host = body["hosts"][0]
+        assert len(host["probes"]) == 2
+        assert host["probes"][0]["outcome"] == "ok"
+        assert host["probes"][1]["outcome"] == "failed"
+        assert host["incident_count"] == 1
+        assert host["open_incident"]["status"] == "open"
+        assert host["incidents"][0]["reason"] == "unreachable (ConnectionError)"
+
+KNOWLEDGE_WIRED = (
+    "2026-12-01 10:00:00,100 INFO llm_router_plugins.utils.knowledge.agentic_knowledge.plugin: "
+    "agentic knowledge wired: adapters=[codex], engine=configured, redis=configured, read=True, "
+    "write=True, phase_rules=on, stream=kb:events"
+)
+KNOWLEDGE_MINED = (
+    "2026-12-01 10:00:05,200 DEBUG ...plugin: agentic knowledge mined: "
+    "events=2 kinds=recipe,deadend loop=1"
+)
+KNOWLEDGE_SEARCH = (
+    "2026-12-01 10:00:05,450 INFO ...sse: knowledge search answered (kb_repo-api): "
+    "3 hits in 148 ms, scale=cosine"
+)
+KNOWLEDGE_WORKER_IDLE = (
+    "2026-12-01 10:00:09,100 INFO worker: knowledge worker idle (indexed=12 dropped=1 pending=0 "
+    "oldest_age_s=0 stream=kb:events group=kb)"
+)
+KNOWLEDGE_ENTRY = (
+    "2026-12-01 10:00:10,200 DEBUG worker: knowledge entry 1701-0: kind=recipe scope=repo/api "
+    "thread=t-1 fingerprint=abc123"
+)
+DIAG_FALLBACK = (
+    "2026-12-01 10:00:20,100 WARNING llm_router_api.core.model_handler: No available provider "
+    "for model 'gpt-x' (all providers busy) - falling back to model 'gpt-y'"
+)
+DIAG_SERVICES_DOWN = (
+    "2026-12-01 10:00:27,100 WARNING llm_router_api.core.monitor.services_monitor: "
+    "[services-monitor.status] host http://10.0.0.9:8080 is unreachable"
+)
+
+
+def _wait_both(client, timeout: float = 3.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        state = client.get("/api/state").json()
+        knowledge_lines = (state.get("knowledge") or {}).get("totals", {}).get("lines", 0)
+        diagnostics_lines = (state.get("diagnostics") or {}).get("totals", {}).get("lines", 0)
+        if knowledge_lines and diagnostics_lines:
+            return state
+        time.sleep(0.05)
+    raise AssertionError("knowledge/diagnostics did not populate in time")
+
+
+def test_state_snapshot_carries_compact_knowledge_and_diagnostics(tmp_path):
+    text = "\n".join(
+        [KNOWLEDGE_WIRED, KNOWLEDGE_MINED, KNOWLEDGE_SEARCH, KNOWLEDGE_WORKER_IDLE,
+         KNOWLEDGE_ENTRY, DIAG_FALLBACK, DIAG_SERVICES_DOWN]
+    ) + "\n"
+    with _client(tmp_path, text) as client:
+        state = _wait_both(client)
+        knowledge = state["knowledge"]
+        assert knowledge["plugin"]["mined_events"] == 2
+        assert knowledge["searches"]["answered"] == 1
+        assert knowledge["worker"]["state"] == "running"
+        assert knowledge["worker"]["indexed"] == 12
+        assert knowledge["scopes"][0]["scope"] == "repo/api"
+        # Compact: the recent feed is capped, the full feeds stay server-side.
+        assert len(knowledge["recent"]) <= 25
+        assert "entries" not in knowledge
+        assert "failures" not in knowledge
+        diagnostics = state["diagnostics"]
+        assert diagnostics["subsystems"][0]["key"] in ("fallback", "services")
+        assert diagnostics["services"]["hosts"][0]["status"] == "down"
+        assert len(diagnostics["incidents"]) <= 30
+
+
+def test_knowledge_endpoint_returns_full_detail(tmp_path):
+    text = "\n".join([KNOWLEDGE_WIRED, KNOWLEDGE_MINED, KNOWLEDGE_SEARCH,
+                      KNOWLEDGE_WORKER_IDLE, KNOWLEDGE_ENTRY]) + "\n"
+    log = tmp_path / "router.log"
+    log.write_text(text, encoding="utf-8")
+    app = create_app(str(log), follow=False, read_from_start=True, poll_interval=0.05)
+    with TestClient(app) as client:
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if (client.get("/api/knowledge").json().get("totals") or {}).get("lines"):
+                break
+            time.sleep(0.05)
+        body = client.get("/api/knowledge").json()
+    assert body["totals"]["lines"] == 5
+    assert body["wiring"]["summary"].startswith("adapters=")
+    assert body["entries"][0]["kind"] == "recipe"
+    assert body["search_feed"][0]["collection"] == "kb_repo-api"
+    assert body["log_path"].endswith("router.log")
+
+
+def test_diagnostics_endpoint_returns_full_detail(tmp_path):
+    text = "\n".join([DIAG_FALLBACK, DIAG_SERVICES_DOWN]) + "\n"
+    log = tmp_path / "router.log"
+    log.write_text(text, encoding="utf-8")
+    app = create_app(str(log), follow=False, read_from_start=True, poll_interval=0.05)
+    with TestClient(app) as client:
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if (client.get("/api/diagnostics").json().get("totals") or {}).get("lines"):
+                break
+            time.sleep(0.05)
+        body = client.get("/api/diagnostics").json()
+    assert body["totals"]["lines"] == 2
+    assert body["totals"]["warn"] == 2
+    assert [item["kind"] for item in body["incidents"]] == ["services_status", "fallback"]

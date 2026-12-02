@@ -1,0 +1,759 @@
+"""Agentic-knowledge subsystem read from plugin log lines.
+
+The ``agentic knowledge`` layer (llm-router-plugins) mines episodes from agent
+traffic, publishes them to a Redis stream and indexes them into an SSE engine
+through a separate worker process. Its log lines (all prefixed ``agentic
+knowledge`` or ``knowledge``) describe three independent things, and this
+module keeps three independent views:
+
+- the **plugin wiring** (one ``agentic knowledge wired: ...`` line per
+  process, the only place that says whether write/mining are enabled at all);
+- the **request path** (per request: parsed, mined events and their kinds,
+  publish/dedup counters, search asks/hits/memos/failures, read-budget
+  skips, write skips);
+- the **worker** (a separate process: start/stop, idle heartbeats with the
+  pending backlog, batch throughput, per-entry indexing decisions,
+  supersede/retention/cache maintenance).
+
+Per-scope (repository) aggregates are derived from the lines that carry a
+scope: mined kinds, published/deduplicated events, searches by collection.
+
+Parsing is tolerant: anything unrecognised yields ``None`` and is ignored.
+"""
+from __future__ import annotations
+
+import re
+from collections import Counter, deque
+from typing import Dict, List, Optional
+
+from .parser import extract_timestamp
+from .hosts import parse_ts_epoch
+
+# Retention windows: the feed is a recent-line ticker, the counters are
+# cumulative and survive the window.
+MAX_RECENT = 200
+# Lines shipped with every SSE delta: a ticker, not the whole window.
+COMPACT_RECENT = 25
+MAX_SEARCHES = 100
+MAX_ENTRIES = 100
+MAX_FAILURES = 50
+
+# Kinds the miner can emit (documents.KNOWLEDGE_KINDS + doc); unknown kinds
+# still land in the per-kind counters, this only fixes display order.
+KNOWN_KINDS = (
+    "recipe", "deadend", "playbook", "task_solution",
+    "tool_recipe", "session_archive", "doc",
+)
+
+_KV_RE = re.compile(r"(?P<key>[a-zA-Z_]+)=(?P<value>\S+)")
+_KINDS_RE = re.compile(r"kinds=(?P<kinds>[^\s]+)")
+_INT_RE = re.compile(r"-?\d+")
+
+_WIRED_RE = re.compile(r"agentic knowledge wired:\s*(?P<summary>.+)$")
+_REQUEST_RE = re.compile(
+    r"agentic knowledge request:\s*adapter=(?P<adapter>\S+)\s+"
+    r"class=(?P<cls>\S+)\s+scope=(?P<scope>\S+)\s+mode=(?P<mode>\S+)(?P<rest>.*)$"
+)
+_MINED_RE = re.compile(
+    r"agentic knowledge mined:\s*events=(?P<events>\d+)\s+"
+    r"kinds=(?P<kinds>\S+)\s+loop=(?P<loop>\d+)"
+)
+_WRITE_SKIP_RE = re.compile(r"agentic knowledge write skipped:\s*(?P<reason>.+)$")
+
+_SEARCH_MEMO_RE = re.compile(
+    r"knowledge search answered from memo \((?P<collection>[^)]*)\):\s*"
+    r"(?P<hits>\d+) hits, engine not asked"
+)
+_SEARCH_EMPTY_RE = re.compile(
+    r"knowledge search answered \((?P<collection>[^)]*)\): nothing indexed yet"
+)
+_SEARCH_FAILED_RE = re.compile(
+    r"knowledge search failed \((?P<collection>[^)]*)\) after (?P<ms>\d+) ms: (?P<reason>.+)$"
+)
+_SEARCH_ANSWERED_RE = re.compile(
+    r"knowledge search answered \((?P<collection>[^)]*)\):\s*"
+    r"(?P<hits>\d+) hits in (?P<ms>\d+) ms, scale=(?P<scale>\S+)"
+)
+_SEARCH_ASKED_RE = re.compile(r"knowledge search asked (?P<subject>.+)$")
+_REASK_FAILED_RE = re.compile(
+    r"contested knowledge re-ask failed \((?P<collection>[^)]*)\): (?P<reason>.+)$"
+)
+_REASK_RERANK_RE = re.compile(
+    r"knowledge re-ask re-ranked \((?P<collection>[^)]*)\):\s*"
+    r"(?P<hits>\d+) hits in (?P<ms>\d+) ms"
+)
+
+_WORKER_STARTED_RE = re.compile(
+    r"knowledge worker started\s*(?:\(group=(?P<group>\S+)"
+    r"(?:\s+consumer=(?P<consumer>\S+)(?:\s+stream=(?P<stream>\S+))?)?\))?"
+)
+_WORKER_STOPPED_RE = re.compile(
+    r"knowledge worker stopped\s*(?:\((?P<indexed>\d+) indexed,\s*(?P<dropped>\d+) dropped\))?"
+)
+_WORKER_IDLE_RE = re.compile(
+    r"knowledge worker idle\s*(?:\(indexed=(?P<indexed>\d+)"
+    r"\s+dropped=(?P<dropped>\d+)"
+    r"(?:\s+pending=(?P<pending>\d+))?"
+    r"(?:\s+oldest_age_s=(?P<oldest>\d+))?"
+    r"(?:\s+stream=(?P<stream>\S+))?"
+    r"(?:\s+group=(?P<group>\S+))?\))?"
+)
+_BATCH_RE = re.compile(
+    r"knowledge batch:\s*(?P<read>\d+) read,\s*(?P<indexed>\d+) indexed,\s*"
+    r"(?P<dropped>\d+) dropped in (?P<seconds>\d+\.\d+)s"
+)
+_READ_RETURNED_RE = re.compile(r"knowledge read returned (?P<n>\d+) entr")
+_ENTRY_RE = re.compile(
+    r"knowledge entry (?P<id>\S+): kind=(?P<kind>\S+)\s+scope=(?P<scope>\S+)"
+    r"(?:\s+thread=(?P<thread>\S+))?(?:\s+fingerprint=(?P<fingerprint>\S+))?$"
+)
+_ENTRY_SKIPPED_RE = re.compile(
+    r"knowledge entry (?P<id>\S+) skipped \(version this worker reads is (?P<version>\d+)\)"
+)
+_ENTRY_PREP_FAILED_RE = re.compile(
+    r"knowledge entry (?P<id>\S+) of scope=(?P<scope>\S+) could not be prepared: (?P<reason>.+)$"
+)
+_INDEX_RETRY_RE = re.compile(
+    r"knowledge index failed, retrying \(fingerprint=(?P<fp>\S+), attempt (?P<attempt>\d+)/(?P<max>\d+),\s*(?P<reason>.+?)\)$"
+)
+_INDEX_DROP_RE = re.compile(
+    r"knowledge index failed, dropping \(fingerprint=(?P<fp>\S+), (?P<reason>.+?)\)?$"
+)
+_UPLOAD_FAILED_RE = re.compile(
+    r"knowledge upload of (?P<n>\d+) document\(s\) to (?P<collection>\S+) failed: (?P<reason>.+)$"
+)
+_SUPERSEDED_RE = re.compile(
+    r"knowledge superseded (?P<n>\d+) older recipe\(s\) of (?P<sig>\S+) in (?P<collection>\S+)$"
+)
+_DOCS_RETIRED_RE = re.compile(
+    r"knowledge docs retired (?P<n>\d+) superseded document\(s\) in (?P<collection>\S+)$"
+)
+_RETENTION_RE = re.compile(
+    r"knowledge retention deleted (?P<n>\d+) archived document\(s\) older than\s+(?P<cutoff>\S+) from (?P<collection>\S+)$"
+)
+_CACHE_CLEARED_RE = re.compile(
+    r"knowledge cache cleared: (?P<n>\d+) key\(s\) removed \((?P<detail>[^)]*)\)$"
+)
+_PUBLISH_INCOMPLETE_RE = re.compile(
+    r"knowledge publish incomplete: (?P<published>\d+) published,\s*"
+    r"(?P<dedup>\d+) deduplicated, (?P<failed>\d+) failed \((?P<reason>.+?)\)$"
+)
+_BUDGET_RE = re.compile(
+    r"knowledge read budget of (?P<seconds>\d+\.\d+)s spent before (?P<skipped>\d+) of (?P<total>\d+) search\(es\)"
+)
+_WORKER_READ_FAILED_RE = re.compile(r"knowledge worker read failed: (?P<reason>.+)$")
+_PARSE_FAILED_RE = re.compile(r"agentic knowledge parse failed: (?P<reason>.+)$")
+
+
+def _payload(ts: str, line: str, line_no: int, **fields) -> Dict:
+    return {
+        "ts": ts,
+        "ts_epoch": parse_ts_epoch(ts),
+        "raw": line.rstrip("\n"),
+        "line_no": line_no,
+        **fields,
+    }
+
+
+def _kind_list(value: str) -> List[str]:
+    value = (value or "").strip().strip("[]()")
+    if not value or value == "-":
+        return []
+    return [k for k in (part.strip() for part in value.split(",")) if k]
+
+
+def parse_knowledge_line(line: str, line_no: int = 0) -> Optional[Dict]:
+    """Classify one line as agentic-knowledge evidence, or ``None``.
+
+    ``kind`` values: ``wired`` (plugin), ``request``/``mined``/``search``/
+    ``write_skipped``/``publish_incomplete`` (request path), ``worker``/
+    ``entry``/``maintenance`` (worker process), ``failure`` (any other
+    warning/error from the layer).
+    """
+    ts = extract_timestamp(line)
+
+    match = _WIRED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="wired",
+                        summary=match.group("summary").strip())
+
+    match = _REQUEST_RE.search(line)
+    if match:
+        shape = {
+            key: value
+            for key, value in _KV_RE.findall(match.group("rest") or "")
+        }
+        return _payload(ts, line, line_no, kind="request",
+                        adapter=match.group("adapter"),
+                        cls=match.group("cls"),
+                        scope=match.group("scope"),
+                        mode=match.group("mode"),
+                        shape=shape)
+
+    match = _MINED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="mined",
+                        events=int(match.group("events")),
+                        kinds=_kind_list(match.group("kinds")),
+                        loop=int(match.group("loop")))
+
+    match = _WRITE_SKIP_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="write_skipped",
+                        reason=match.group("reason").strip())
+
+    match = _SEARCH_MEMO_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="search_memo",
+                        collection=match.group("collection"),
+                        hits=int(match.group("hits")))
+
+    match = _SEARCH_FAILED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="search_failed",
+                        collection=match.group("collection"),
+                        ms=int(match.group("ms")),
+                        reason=match.group("reason").strip())
+
+    match = _SEARCH_EMPTY_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="search_empty",
+                        collection=match.group("collection"))
+
+    match = _SEARCH_ANSWERED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="search_answered",
+                        collection=match.group("collection"),
+                        hits=int(match.group("hits")),
+                        ms=int(match.group("ms")),
+                        scale=match.group("scale"))
+
+    match = _SEARCH_ASKED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="search_asked",
+                        subject=match.group("subject").strip())
+
+    match = _REASK_FAILED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="reask_failed",
+                        collection=match.group("collection"),
+                        reason=match.group("reason").strip())
+
+    match = _REASK_RERANK_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="reask_rerank",
+                        collection=match.group("collection"),
+                        hits=int(match.group("hits")),
+                        ms=int(match.group("ms")))
+
+    match = _WORKER_STARTED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="worker_started",
+                        group=match.group("group") or "",
+                        consumer=match.group("consumer") or "",
+                        stream=match.group("stream") or "")
+
+    match = _WORKER_STOPPED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="worker_stopped",
+                        indexed=int(match.group("indexed") or 0),
+                        dropped=int(match.group("dropped") or 0))
+
+    match = _WORKER_IDLE_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="worker_idle",
+                        indexed=int(match.group("indexed") or 0),
+                        dropped=int(match.group("dropped") or 0),
+                        pending=int(match.group("pending") or 0),
+                        oldest_age_s=int(match.group("oldest") or 0),
+                        stream=match.group("stream") or "",
+                        group=match.group("group") or "")
+
+    match = _BATCH_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="batch",
+                        read=int(match.group("read")),
+                        indexed=int(match.group("indexed")),
+                        dropped=int(match.group("dropped")),
+                        seconds=float(match.group("seconds")))
+
+    match = _READ_RETURNED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="read_returned",
+                        n=int(match.group("n")))
+
+    match = _ENTRY_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="entry",
+                        id=match.group("id"),
+                        kind_name=match.group("kind"),
+                        scope=match.group("scope"),
+                        thread=match.group("thread") or "",
+                        fingerprint=match.group("fingerprint") or "")
+
+    match = _ENTRY_SKIPPED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="entry_skipped",
+                        id=match.group("id"),
+                        version=int(match.group("version")))
+
+    match = _ENTRY_PREP_FAILED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="entry_failed",
+                        id=match.group("id"),
+                        scope=match.group("scope"),
+                        reason=match.group("reason").strip())
+
+    match = _INDEX_RETRY_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="index_retry",
+                        fingerprint=match.group("fp"),
+                        attempt=int(match.group("attempt")),
+                        max_attempts=int(match.group("max")),
+                        reason=match.group("reason").strip())
+
+    match = _INDEX_DROP_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="index_drop",
+                        fingerprint=match.group("fp"),
+                        reason=match.group("reason").strip())
+
+    match = _UPLOAD_FAILED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="upload_failed",
+                        n=int(match.group("n")),
+                        collection=match.group("collection"),
+                        reason=match.group("reason").strip())
+
+    match = _SUPERSEDED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="maintenance",
+                        what="superseded", n=int(match.group("n")),
+                        detail=match.group("sig"),
+                        collection=match.group("collection"))
+
+    match = _DOCS_RETIRED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="maintenance",
+                        what="docs_retired", n=int(match.group("n")),
+                        detail="",
+                        collection=match.group("collection"))
+
+    match = _RETENTION_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="maintenance",
+                        what="retention", n=int(match.group("n")),
+                        detail=match.group("cutoff"),
+                        collection=match.group("collection"))
+
+    match = _CACHE_CLEARED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="maintenance",
+                        what="cache_cleared", n=int(match.group("n")),
+                        detail=match.group("detail"),
+                        collection="")
+
+    match = _PUBLISH_INCOMPLETE_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="publish_incomplete",
+                        published=int(match.group("published")),
+                        dedup=int(match.group("dedup")),
+                        failed=int(match.group("failed")),
+                        reason=match.group("reason").strip())
+
+    match = _BUDGET_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="budget",
+                        seconds=float(match.group("seconds")),
+                        skipped=int(match.group("skipped")),
+                        total=int(match.group("total")))
+
+    match = _WORKER_READ_FAILED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="worker_read_failed",
+                        reason=match.group("reason").strip())
+
+    match = _PARSE_FAILED_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="parse_failed",
+                        message=match.group("reason").strip())
+
+    # Any remaining warning/error line of the layer: a failure worth counting.
+    if re.search(r"\b(?:WARNING|ERROR|CRITICAL)\b", line[:160]) and (
+        "knowledge" in line or "agentic knowledge" in line
+    ):
+        message = line
+        for marker in ("knowledge ", "agentic knowledge "):
+            idx = line.find(marker)
+            if idx != -1:
+                message = line[idx + len(marker):]
+                break
+        return _payload(ts, line, line_no, kind="failure",
+                        message=message.strip()[:300])
+    return None
+
+
+class KnowledgeRegistry:
+    """Aggregates agentic-knowledge lines into plugin / request / worker views."""
+
+    def __init__(self) -> None:
+        self.wiring: Optional[Dict] = None
+        self.plugin_requests = 0
+        self.parse_failures = 0
+        self.mined_events = 0
+        self.mined_lines = 0
+        self.kind_counts: Counter = Counter()
+        self.write_skips = 0
+        self.publish_counts = {"published": 0, "deduplicated": 0, "failed": 0}
+        self.searches = Counter()
+        self.search_hits_total = 0
+        self.search_ms_total = 0
+        self.budget_skips = 0
+        self.scopes: Dict[str, Dict] = {}
+        self.collections: Dict[str, Dict] = {}
+        self.worker = {
+            "state": "unknown",
+            "group": "",
+            "consumer": "",
+            "stream": "",
+            "indexed": 0,
+            "dropped": 0,
+            "pending": None,
+            "oldest_age_s": None,
+            "batches": 0,
+            "read_total": 0,
+            "indexed_total": 0,
+            "dropped_total": 0,
+            "seconds_total": 0.0,
+            "entry_seen": 0,
+            "entry_skipped": 0,
+            "index_retries": 0,
+            "index_drops": 0,
+            "uploads_failed": 0,
+            "last_idle_ts": "",
+        }
+        self.entries: List[Dict] = []
+        self.maintenance: List[Dict] = []
+        self.search_feed: List[Dict] = []
+        self.failures: List[Dict] = []
+        self.recent: deque = deque(maxlen=MAX_RECENT)
+        self.total_lines = 0
+        self.last_activity_epoch: Optional[float] = None
+        self.first_ts = ""
+        self.last_ts = ""
+
+    # ------------------------------------------------------------- helpers
+    def _touch(self, ts: str, epoch: Optional[float]) -> None:
+        if ts:
+            if not self.first_ts or ts < self.first_ts:
+                self.first_ts = ts
+            if ts > self.last_ts:
+                self.last_ts = ts
+        if epoch is not None:
+            if self.last_activity_epoch is None or epoch > self.last_activity_epoch:
+                self.last_activity_epoch = epoch
+
+    def _scope(self, name: str) -> Dict:
+        if name == "-" or not name:
+            return {}
+        return self.scopes.setdefault(name, {
+            "scope": name,
+            "requests": 0,
+            "mined_events": 0,
+            "kinds": Counter(),
+        })
+
+    def _collection(self, name: str) -> Dict:
+        if not name:
+            return {}
+        return self.collections.setdefault(name, {
+            "collection": name,
+            "asked": 0,
+            "answered": 0,
+            "memo": 0,
+            "empty": 0,
+            "failed": 0,
+            "hits": 0,
+            "ms_total": 0,
+            "ms_calls": 0,
+            "reask_rerank": 0,
+        })
+
+    # -------------------------------------------------------------- ingest
+    def ingest(self, line: str, line_no: int = 0) -> Optional[Dict]:
+        payload = parse_knowledge_line(line, line_no=line_no)
+        if payload is None:
+            return None
+        self.total_lines += 1
+        self._touch(payload["ts"], payload["ts_epoch"])
+        kind = payload["kind"]
+        self.recent.appendleft({
+            "ts": payload["ts"],
+            "kind": kind,
+            "message": self._feed_message(payload),
+            "level": self._level(line),
+        })
+        if len(self.recent) > MAX_RECENT:
+            self.recent.pop()
+
+        if kind == "wired":
+            self.wiring = payload
+        elif kind == "request":
+            self.plugin_requests += 1
+            scope = self._scope(payload["scope"])
+            if scope:
+                scope["requests"] += 1
+        elif kind == "mined":
+            self.mined_lines += 1
+            self.mined_events += payload["events"]
+            for k in payload["kinds"]:
+                self.kind_counts[k] += 1
+        elif kind == "write_skipped":
+            self.write_skips += 1
+        elif kind == "publish_incomplete":
+            self.publish_counts["published"] += payload["published"]
+            self.publish_counts["deduplicated"] += payload["dedup"]
+            self.publish_counts["failed"] += payload["failed"]
+        elif kind in ("search_asked", "search_answered", "search_memo",
+                      "search_empty", "search_failed", "reask_rerank"):
+            self._ingest_search(payload)
+        elif kind == "budget":
+            self.budget_skips += 1
+        elif kind == "worker_started":
+            self.worker["state"] = "running"
+            for field in ("group", "consumer", "stream"):
+                if payload.get(field):
+                    self.worker[field] = payload[field]
+        elif kind == "worker_stopped":
+            self.worker["state"] = "stopped"
+            self.worker["indexed"] = payload["indexed"]
+            self.worker["dropped"] = payload["dropped"]
+        elif kind == "worker_idle":
+            self.worker["state"] = "running"
+            self.worker["indexed"] = payload["indexed"]
+            self.worker["dropped"] = payload["dropped"]
+            self.worker["pending"] = payload["pending"]
+            self.worker["oldest_age_s"] = payload["oldest_age_s"]
+            if payload.get("stream"):
+                self.worker["stream"] = payload["stream"]
+            if payload.get("group"):
+                self.worker["group"] = payload["group"]
+            self.worker["last_idle_ts"] = payload["ts"]
+        elif kind == "batch":
+            self.worker["batches"] += 1
+            self.worker["read_total"] += payload["read"]
+            self.worker["indexed_total"] += payload["indexed"]
+            self.worker["dropped_total"] += payload["dropped"]
+            self.worker["seconds_total"] += payload["seconds"]
+        elif kind == "read_returned":
+            pass
+        elif kind == "entry":
+            self.worker["entry_seen"] += 1
+            scope = self._scope(payload["scope"])
+            if scope:
+                scope["mined_events"] += 1
+                scope["kinds"][payload["kind_name"]] += 1
+            self.entries.insert(0, {
+                "ts": payload["ts"],
+                "id": payload["id"],
+                "kind": payload["kind_name"],
+                "scope": payload["scope"],
+                "thread": payload["thread"],
+                "fingerprint": payload["fingerprint"],
+            })
+            del self.entries[MAX_ENTRIES:]
+        elif kind == "entry_skipped":
+            self.worker["entry_skipped"] += 1
+        elif kind == "entry_failed":
+            self._failure(payload, what="entry")
+        elif kind == "index_retry":
+            self.worker["index_retries"] += 1
+        elif kind == "index_drop":
+            self.worker["index_drops"] += 1
+            self._failure(payload, what="index_drop")
+        elif kind == "upload_failed":
+            self.worker["uploads_failed"] += 1
+            self._failure(payload, what="upload")
+        elif kind == "maintenance":
+            self.maintenance.insert(0, {
+                "ts": payload["ts"],
+                "what": payload["what"],
+                "n": payload["n"],
+                "detail": payload["detail"],
+                "collection": payload["collection"],
+            })
+            del self.maintenance[MAX_FAILURES:]
+        elif kind == "worker_read_failed":
+            self._failure(payload, what="worker_read")
+        elif kind == "parse_failed":
+            self.parse_failures += 1
+            self._failure(payload, what="parse")
+        elif kind == "failure":
+            self._failure(payload, what="other")
+        return payload
+
+    def _failure(self, payload: Dict, what: str) -> None:
+        self.failures.insert(0, {
+            "ts": payload["ts"],
+            "what": what,
+            "message": payload.get("message")
+            or payload.get("reason")
+            or payload.get("raw", ""),
+        })
+        del self.failures[MAX_FAILURES:]
+
+    def _ingest_search(self, payload: Dict) -> None:
+        kind = payload["kind"]
+        if kind == "search_asked":
+            # The subject is "query (collection)"-free: it names the query and
+            # its filters, not the collection, so it only counts globally.
+            self.searches["asked"] += 1
+            return
+        collection = self._collection(payload["collection"])
+        if not collection:
+            return
+        if kind == "search_answered":
+            self.searches["answered"] += 1
+            collection["asked"] += 1
+            collection["answered"] += 1
+            collection["hits"] += payload["hits"]
+            collection["ms_total"] += payload["ms"]
+            collection["ms_calls"] += 1
+            self.search_hits_total += payload["hits"]
+            self.search_ms_total += payload["ms"]
+        elif kind == "search_memo":
+            self.searches["memo"] += 1
+            collection["asked"] += 1
+            collection["memo"] += 1
+            collection["hits"] += payload["hits"]
+            self.search_hits_total += payload["hits"]
+        elif kind == "search_empty":
+            self.searches["empty"] += 1
+            collection["asked"] += 1
+            collection["empty"] += 1
+        elif kind == "search_failed":
+            self.searches["failed"] += 1
+            collection["asked"] += 1
+            collection["failed"] += 1
+            collection["ms_total"] += payload["ms"]
+            collection["ms_calls"] += 1
+        elif kind == "reask_rerank":
+            self.searches["reask_rerank"] += 1
+            collection["reask_rerank"] += 1
+            collection["hits"] += payload["hits"]
+        if kind in ("search_answered", "search_memo", "search_empty",
+                    "search_failed"):
+            self.search_feed.insert(0, {
+                "ts": payload["ts"],
+                "kind": kind,
+                "collection": payload["collection"],
+                "hits": payload.get("hits"),
+                "ms": payload.get("ms"),
+                "reason": payload.get("reason", ""),
+            })
+            del self.search_feed[MAX_SEARCHES:]
+
+    @staticmethod
+    def _level(line: str) -> str:
+        head = line[:80]
+        for level in ("ERROR", "CRITICAL", "WARNING", "INFO", "DEBUG"):
+            if level in head:
+                return level.lower()
+        return "info"
+
+    @staticmethod
+    def _feed_message(payload: Dict) -> str:
+        kind = payload["kind"]
+        if kind == "wired":
+            return payload["summary"][:200]
+        if kind == "request":
+            return (f"request adapter={payload['adapter']} class={payload['cls']} "
+                    f"scope={payload['scope']} mode={payload['mode']}")
+        if kind == "mined":
+            return f"mined events={payload['events']} kinds={','.join(payload['kinds']) or '-'}"
+        if kind == "search_asked":
+            return f"search asked {payload['subject'][:160]}"
+        if kind.startswith("search_"):
+            return f"{kind} {payload['collection']} hits={payload.get('hits', '-')} ms={payload.get('ms', '-')}"
+        if kind in ("entry",):
+            return f"entry {payload['id']} kind={payload['kind_name']} scope={payload['scope']}"
+        if kind == "maintenance":
+            return f"{payload['what']} n={payload['n']} {payload['collection']}"
+        return payload.get("message") or payload.get("reason") or payload["raw"][:200]
+
+    # ----------------------------------------------------------------- view
+    def snapshot(self, detailed: bool = True) -> Dict:
+        kinds = {k: int(self.kind_counts.get(k, 0)) for k in KNOWN_KINDS}
+        for k, count in self.kind_counts.items():
+            if k not in kinds:
+                kinds[k] = int(count)
+        worker = dict(self.worker)
+        worker["avg_batch_s"] = (
+            round(self.worker["seconds_total"] / self.worker["batches"], 3)
+            if self.worker["batches"] else None
+        )
+        scope_view = []
+        for name, scope in sorted(self.scopes.items()):
+            view = {
+                "scope": name,
+                "requests": scope["requests"],
+                "mined_events": scope["mined_events"],
+                "kinds": dict(scope["kinds"]),
+            }
+            scope_view.append(view)
+        collection_view = []
+        for name, col in sorted(self.collections.items()):
+            view = {
+                "collection": name,
+                "asked": col["asked"],
+                "answered": col["answered"],
+                "memo": col["memo"],
+                "empty": col["empty"],
+                "failed": col["failed"],
+                "hits": col["hits"],
+                "ms_total": col["ms_total"],
+                "ms_calls": col["ms_calls"],
+                "reask_rerank": col["reask_rerank"],
+            }
+            if col["asked"]:
+                # Multiple hits per search are normal: report the average, not a rate.
+                view["avg_hits"] = round(col["hits"] / col["asked"], 2)
+            if col["ms_calls"]:
+                view["avg_ms"] = round(col["ms_total"] / col["ms_calls"], 1)
+            collection_view.append(view)
+        snapshot = {
+            "wiring": self.wiring,
+            "plugin": {
+                "requests": self.plugin_requests,
+                "parse_failures": self.parse_failures,
+                "mined_lines": self.mined_lines,
+                "mined_events": self.mined_events,
+                "kinds": kinds,
+                "write_skips": self.write_skips,
+                "publish": dict(self.publish_counts),
+                "budget_skips": self.budget_skips,
+            },
+            "searches": dict(self.searches),
+            "search_hits_total": self.search_hits_total,
+            "search_ms_total": self.search_ms_total,
+            "worker": worker,
+            "scopes": scope_view,
+            "collections": collection_view,
+            "totals": {
+                "lines": self.total_lines,
+                "entries": self.worker["entry_seen"],
+                "failures": len(self.failures),
+                "scopes": len(self.scopes),
+            },
+            "first_ts": self.first_ts,
+            "last_ts": self.last_ts,
+            "last_activity_epoch": self.last_activity_epoch,
+        }
+        snapshot["recent"] = [dict(item) for item in list(self.recent)[:COMPACT_RECENT]]
+        if detailed:
+            snapshot["recent"] = [dict(item) for item in self.recent]
+            snapshot["search_feed"] = [dict(item) for item in self.search_feed]
+            snapshot["entries"] = [dict(item) for item in self.entries]
+            snapshot["maintenance"] = [dict(item) for item in self.maintenance]
+            snapshot["failures"] = [dict(item) for item in self.failures]
+        return snapshot

@@ -4,6 +4,9 @@ from collections import Counter, deque
 from typing import Dict, List, Optional
 
 from .events import RouterEventLog, parse_ts_epoch
+from .diagnostics import DiagnosticsRegistry
+from .hosts import STALE_AFTER_S, HostRegistry
+from .knowledge import KnowledgeRegistry
 from .parser import KNOWN_MODES, RoutingEvent
 
 MAX_RAW_LINES = 400
@@ -22,7 +25,12 @@ class DashboardState:
     ``requests`` / ``sessions``.
     """
 
-    def __init__(self, session_gap_s: float = SESSION_GAP_S, max_events: int = MAX_EVENTS) -> None:
+    def __init__(
+        self,
+        session_gap_s: float = SESSION_GAP_S,
+        max_events: int = MAX_EVENTS,
+        stale_after_s: float = STALE_AFTER_S,
+    ) -> None:
         self.session_gap_s = float(session_gap_s)
         self.max_events = int(max_events)
         self.raw_lines: deque = deque(maxlen=MAX_RAW_LINES)
@@ -39,6 +47,11 @@ class DashboardState:
         self.sessions: List[dict] = []
         self._last_routing_epoch: Optional[float] = None
         self._event_by_line: Dict[int, dict] = {}
+        self.hosts = HostRegistry(stale_after_s=stale_after_s)
+        # Two more readers of the same stream: the knowledge layer's own
+        # telemetry and the "everything else that goes wrong" diagnostics.
+        self.knowledge = KnowledgeRegistry()
+        self.diagnostics = DiagnosticsRegistry()
 
     # ----------------------------------------------------------------- raw
     def add_raw_line(self, line: str) -> None:
@@ -124,7 +137,15 @@ class DashboardState:
         return ev
 
     def add_request_line(self, line: str, line_no: int = 0) -> Optional[str]:
-        """Correlate one raw line; routing lines also feed :meth:`add_event`."""
+        """Correlate one raw line; routing lines also feed :meth:`add_event`.
+
+        Provider-monitor / keep-alive lines carry no request information, so
+        they are folded into the host registry here as well; that keeps a
+        single ingestion entry point for every line of the log.
+        """
+        self.hosts.ingest(line, line_no=line_no)
+        self.knowledge.ingest(line, line_no=line_no)
+        self.diagnostics.ingest(line, line_no=line_no)
         result = self.requests.ingest(line, line_no=line_no)
         if result is None:
             return None
@@ -205,6 +226,14 @@ class DashboardState:
             "total_events": self.total_events,
             "last_event": self.last_event,
             "sessions": self._sessions_view(),
+            # Compact host view: the sparkline travels as a string, per-probe
+            # detail stays behind GET /api/hosts.
+            "hosts": self.hosts.snapshot(detailed=False),
+            # Same rule for the two new registries: the compact view travels
+            # with every snapshot/delta, full detail behind /api/knowledge and
+            # /api/diagnostics.
+            "knowledge": self.knowledge.snapshot(detailed=False),
+            "diagnostics": self.diagnostics.snapshot(detailed=False),
         }
 
     def snapshot(self) -> dict:

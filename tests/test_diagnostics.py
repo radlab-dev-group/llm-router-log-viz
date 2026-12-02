@@ -1,0 +1,395 @@
+"""Router diagnostics lines: fallbacks, retries, services, LB, auth, keep-alive."""
+from llm_router_log_viz.diagnostics import (
+    DiagnosticsRegistry,
+    parse_diagnostics_line,
+)
+from llm_router_log_viz.state import DashboardState
+
+FALLBACK = (
+    "2026-12-01 10:00:20,100 WARNING llm_router_api.core.model_handler: No available provider "
+    "for model 'gpt-x' (all providers busy) - falling back to model 'gpt-y'"
+)
+CHAIN_FAILURE = (
+    "2026-12-01 10:00:21,100 ERROR llm_router_api.core.model_handler: No provider available "
+    "for model 'gpt-x' (fallback chain: gpt-x -> gpt-y): TimeoutError"
+)
+CHAIN_FAILURE_SIMPLE = (
+    "2026-12-01 10:00:21,100 ERROR llm_router_api.core.model_handler: No provider available "
+    "for model 'gpt-x': no providers at all"
+)
+CONTEXT_WARNING = (
+    "2026-12-01 10:00:22,100 WARNING llm_router_api.core.model_handler: Fallback model 'gpt-y' "
+    "has a smaller context (32768 tokens) than the requested model 'gpt-x' (131072 tokens)"
+)
+PROVIDER_RETRY = (
+    "2026-12-01 10:00:23,100 WARNING llm_router_api.endpoints.http_dispatch: "
+    " Provider lab-7b responded with 503. Retrying 1/3."
+)
+CONNECTION_RETRY = (
+    "2026-12-01 10:00:24,100 WARNING urllib3.connectionpool: Retrying "
+    "(Retry(total=0, connect=0, read=0, redirect=0, status=0)) after connection broken by "
+    "'NewConnectionError('<urllib3.connection.HTTPConnection object at 0x7f>: Failed to "
+    "establish a new connection: [Errno 113] No route to host')': /v1/chat"
+)
+PROVIDER_ERROR = (
+    "2026-12-01 10:00:25,100 ERROR llm_router_api.endpoints.http_dispatch: [err] provider lab-7b "
+    "— URL: http://10.0.0.5:7000/v1 — error: request exceeds the context"
+)
+STREAM_FAIL = (
+    "2026-12-01 10:00:26,100 ERROR llm_router_api.core.stream_handler: "
+    "Provider request failed: HTTP 500 — boom"
+)
+SERVICES_DOWN = (
+    "2026-12-01 10:00:27,100 WARNING llm_router_api.core.monitor.services_monitor: "
+    "[services-monitor.status] host http://10.0.0.9:8080 is unreachable"
+)
+SERVICES_UP = (
+    "2026-12-01 10:00:28,100 DEBUG llm_router_api.core.monitor.services_monitor: "
+    "[services-monitor.status] host http://10.0.0.9:8080 is available"
+)
+SERVICES_PROBE_FAIL = (
+    "2026-12-01 10:00:28,400 DEBUG llm_router_api.core.monitor.services_monitor: "
+    "[services-monitor] probe failed for http://10.0.0.9:8080: ConnectionError"
+)
+SERVICES_NO_HOST = (
+    "2026-12-01 10:00:28,500 WARNING llm_router_api.core.monitor.services_monitor: "
+    "[services-monitor] no host defined for strategy guardrail-x"
+)
+SERVICES_THREAD = (
+    "2026-12-01 10:00:28,600 DEBUG llm_router_api.core.monitor.services_monitor: [services-monitor] "
+    "thread started"
+)
+LB_STRATEGY = (
+    "2026-12-01 10:00:29,100 INFO llm_router_api.core.lb.provider_strategy_facade: "
+    "[Load balancing] Strategy FirstAvailableOptimNWorkersStrategy"
+)
+SLOT_STALE = (
+    "2026-12-01 10:00:30,100 WARNING lb: first_available_optim_nworkers: 3 worker slot(s) "
+    "were held for more than 900 s without being released and are left to expire within 120 s"
+)
+SLOT_RENEW = (
+    "2026-12-01 10:00:31,100 WARNING lb: first_available_optim_nworkers: could not renew 2 worker slot(s): "
+    "RedisError"
+)
+SLOT_ACQUIRE = (
+    "2026-12-01 10:00:32,100 WARNING lb: first_available_optim_nworkers: "
+    "could not acquire a slot of provider 'lab-7b' for model 'gpt-x': TimeoutError"
+)
+AUTH_INVALID = (
+    "2026-12-01 10:00:33,100 WARNING llm_router_api.auth.middleware: "
+    "Authentication failed: invalid key (prefix=sk-abc)"
+)
+AUTH_DENIED = (
+    "2026-12-01 10:00:34,100 WARNING llm_router_api.auth.middleware: "
+    "Authorization failed: key=k1 endpoint=POST:/v1/responses reason=denied_by_policy"
+)
+AUTH_OK = (
+    "2026-12-01 10:00:35,100 DEBUG llm_router_api.auth.middleware: "
+    "Auth OK: key=k1 endpoint=POST:/v1/responses model=auto_codex"
+)
+AUTH_QUERY = (
+    "2026-12-01 10:00:36,100 WARNING llm_router_api.auth.middleware: "
+    "api_key in query string rejected; use Authorization or x-api-key header"
+)
+KEEP_ALIVE_FAILED = (
+    "2026-12-01 10:00:37,100 ERROR llm_router_api.core.monitor.keep_alive: "
+    "[keep-alive] request failed model=gpt-x id=p-1 host=http://10.0.0.5:7000 "
+    "api_type=openai err=ConnectionError"
+)
+KEEP_ALIVE_NO_PROVIDER = (
+    "2026-12-01 10:00:38,100 ERROR llm_router_api.core.monitor.keep_alive: "
+    "[keep-alive] provider not found for model=gpt-x host=http://10.0.0.5:7000"
+)
+KEEP_ALIVE_UNSUPPORTED = (
+    "2026-12-01 10:00:39,100 WARNING llm_router_api.core.monitor.keep_alive: "
+    "[keep-alive] unsupported api_type=weird (model=gpt-x)"
+)
+KEEP_ALIVE_SENT = (
+    "2026-12-01 10:00:40,100 INFO llm_router_api.core.monitor.keep_alive: "
+    "[keep-alive] Sending prompt to openai model=gpt-x host=http://10.0.0.5:7000"
+)
+PLUGIN_FAIL = (
+    "2026-12-01 10:00:41,100 ERROR guardrails.my_guard: MyGuardrail failed to process payload: boom"
+)
+GUNICORN = (
+    "2026-12-01 09:59:00,100 INFO llm_router_api.core.server: Gunicorn configuration: "
+    "workers=4 threads=16 worker_class=gthread timeout=0"
+)
+WAITRESS = (
+    "2026-12-01 09:59:01,100 INFO llm_router_api.core.server: "
+    "Starting Waitress server on 0.0.0.0:8000 with 4 threads..."
+)
+AUTH_ENABLED = "2026-12-01 09:58:00,100 INFO llm_router_api.core.engine: [AUTH] Authentication is ENABLED"
+UNRELATED = "2026-12-01 10:00:42,100 DEBUG llm_router_api.core.server: all quiet"
+HOST_PROBE = (
+    "2026-12-01 10:00:43,100 DEBUG facade: [provider-monitor.status] cfg-1 "
+    "[http://10.0.0.5:7000] model=gpt-x status=true reason=ok"
+)
+
+
+# ---------------------------------------------------------------- line parsing
+def test_fallback_and_chain_failures():
+    fallback = parse_diagnostics_line(FALLBACK)
+    assert fallback["kind"] == "fallback"
+    assert (fallback["from_model"], fallback["to_model"]) == ("gpt-x", "gpt-y")
+    assert fallback["reason"] == "all providers busy"
+    chain = parse_diagnostics_line(CHAIN_FAILURE)
+    assert chain["kind"] == "chain_failure"
+    assert chain["model"] == "gpt-x"
+    assert chain["chain"] == "gpt-x -> gpt-y"
+    simple = parse_diagnostics_line(CHAIN_FAILURE_SIMPLE)
+    assert simple["kind"] == "chain_failure"
+    assert simple["chain"] == ""
+
+
+def test_fallback_vs_plain_provider_line():
+    # The keep-alive response line mentions a model but is not a fallback.
+    assert parse_diagnostics_line(
+        "2026-12-01 10:00:44,100 DEBUG ka: [keep-alive] response model=gpt-x id=p-1 api_type=openai status=200"
+    ) is None
+
+
+def test_context_warning():
+    payload = parse_diagnostics_line(CONTEXT_WARNING)
+    assert payload["kind"] == "context_warning"
+    assert payload["to_size"] == 32768
+    assert payload["requested_size"] == 131072
+
+
+def test_provider_retry():
+    payload = parse_diagnostics_line(PROVIDER_RETRY)
+    assert payload["kind"] == "provider_retry"
+    assert payload["provider"] == "lab-7b"
+    assert (payload["attempt"], payload["max_attempts"]) == (1, 3)
+
+
+def test_connection_retry_cleans_nested_quotes():
+    payload = parse_diagnostics_line(CONNECTION_RETRY)
+    assert payload["kind"] == "connection_retry"
+    assert payload["reason"].startswith("NewConnectionError: Failed to establish")
+    assert "No route to host" in payload["reason"]
+    assert "object at 0x" not in payload["reason"]
+    assert payload["path"] == "/v1/chat"
+
+
+def test_provider_and_stream_errors():
+    provider = parse_diagnostics_line(PROVIDER_ERROR)
+    assert provider["kind"] == "provider_error"
+    assert provider["provider"] == "lab-7b"
+    stream = parse_diagnostics_line(STREAM_FAIL)
+    assert stream["kind"] == "provider_error"
+    assert stream["status"] == 500
+    assert stream["error"].startswith("boom")
+
+
+def test_services_lines():
+    down = parse_diagnostics_line(SERVICES_DOWN)
+    assert (down["kind"], down["verdict"]) == ("services_status", "unreachable")
+    up = parse_diagnostics_line(SERVICES_UP)
+    assert (up["kind"], up["verdict"]) == ("services_status", "available")
+    probe = parse_diagnostics_line(SERVICES_PROBE_FAIL)
+    assert probe["kind"] == "services_probe_failed"
+    assert probe["host"] == "http://10.0.0.9:8080"
+    assert parse_diagnostics_line(SERVICES_NO_HOST)["strategy"] == "guardrail-x"
+    assert parse_diagnostics_line(SERVICES_THREAD)["action"] == "started"
+
+
+def test_lb_lines():
+    assert parse_diagnostics_line(LB_STRATEGY)["strategy"] == "FirstAvailableOptimNWorkersStrategy"
+    stale = parse_diagnostics_line(SLOT_STALE)
+    assert (stale["what"], stale["n"], stale["seconds"]) == ("stale", 3, 900)
+    assert parse_diagnostics_line(SLOT_RENEW)["n"] == 2
+    acquire = parse_diagnostics_line(SLOT_ACQUIRE)
+    assert (acquire["provider"], acquire["model"]) == ("lab-7b", "gpt-x")
+
+
+def test_slot_release_variants_and_unconfigured_provider():
+    release = parse_diagnostics_line(
+        "2026-12-01 10:00:32,400 WARNING lb: first_available_optim_nworkers: could not release "
+        "the slot of provider 'lab-7b' (model 'gpt-x'); it expires in 120s: RedisError"
+    )
+    assert (release["what"], release["provider"], release["model"]) == ("release", "lab-7b", "gpt-x")
+    assert release["error"] == "RedisError"
+    plain = parse_diagnostics_line(
+        "2026-12-01 10:00:32,500 WARNING lb: first_available_optim_nworkers: could not release "
+        "the slot of provider 'lab-7b': RedisError"
+    )
+    assert (plain["what"], plain["provider"], plain["model"]) == ("release", "lab-7b", "")
+    read = parse_diagnostics_line(
+        "2026-12-01 10:00:32,600 WARNING lb: first_available_optim_nworkers: could not read "
+        "worker-slot counts for model 'gpt-x': TimeoutError"
+    )
+    assert (read["what"], read["model"]) == ("read", "gpt-x")
+    unconfigured = parse_diagnostics_line(
+        "2026-12-01 10:00:32,700 DEBUG lb: first_available_optim_nworkers: provider 'lab-9' "
+        "is reported as active for model 'gpt-x' but is not in the configuration; skipping it"
+    )
+    assert (unconfigured["what"], unconfigured["provider"]) == ("unconfigured", "lab-9")
+
+
+def test_auth_lines():
+    assert parse_diagnostics_line(AUTH_INVALID)["verdict"] == "invalid_key"
+    denied = parse_diagnostics_line(AUTH_DENIED)
+    assert (denied["verdict"], denied["reason"]) == ("denied", "denied_by_policy")
+    assert parse_diagnostics_line(AUTH_OK)["verdict"] == "ok"
+    assert parse_diagnostics_line(AUTH_QUERY)["verdict"] == "query_string"
+
+
+def test_keep_alive_lines():
+    failed = parse_diagnostics_line(KEEP_ALIVE_FAILED)
+    assert (failed["what"], failed["provider_id"]) == ("request_failed", "p-1")
+    assert parse_diagnostics_line(KEEP_ALIVE_NO_PROVIDER)["what"] == "provider_not_found"
+    assert parse_diagnostics_line(KEEP_ALIVE_UNSUPPORTED)["what"] == "unsupported_api_type"
+    sent = parse_diagnostics_line(KEEP_ALIVE_SENT)
+    assert sent["what"] == "sent"
+    # The host-registry keep-alive line stays out of diagnostics.
+    assert parse_diagnostics_line(HOST_PROBE) is None
+
+
+def test_plugin_failure():
+    payload = parse_diagnostics_line(PLUGIN_FAIL)
+    assert (payload["kind"], payload["plugin"]) == ("plugin_failure", "MyGuardrail")
+
+
+def test_startup_lines():
+    gunicorn = parse_diagnostics_line(GUNICORN)
+    assert gunicorn["what"] == "gunicorn"
+    assert gunicorn["text"].startswith("workers=4")
+    assert parse_diagnostics_line(WAITRESS)["what"] == "waitress"
+    assert parse_diagnostics_line(AUTH_ENABLED)["what"] == "auth"
+
+
+def test_unrelated_lines_are_ignored():
+    assert parse_diagnostics_line(UNRELATED) is None
+    # A Codex routing line must not leak into diagnostics.
+    assert parse_diagnostics_line(
+        "2026-12-01 10:00:45,100 INFO [llm_router_plugins.routing.codex] Codex routing: "
+        "mode=plan source=explicit model=m class=main reason=explicit_agent_mode"
+    ) is None
+
+
+# --------------------------------------------------------------- aggregation
+def registry_with(lines) -> DiagnosticsRegistry:
+    registry = DiagnosticsRegistry()
+    for number, line in enumerate(lines, 1):
+        registry.ingest(line, line_no=number)
+    return registry
+
+
+def subsystem(snap, key):
+    return next((item for item in snap["subsystems"] if item["key"] == key), None)
+
+
+def test_fallback_subsystem_counts_and_last():
+    snap = registry_with([FALLBACK, CHAIN_FAILURE, CONTEXT_WARNING]).snapshot()
+    item = subsystem(snap, "fallback")
+    assert item["count"] == 3
+    assert item["error"] == 1
+    assert item["warn"] == 2
+    assert item["last"]["kind"] == "context_warning"
+    # Errors outrank warnings in the panel order.
+    assert snap["subsystems"][0]["key"] == "fallback"
+
+
+def test_provider_subsystem():
+    snap = registry_with([PROVIDER_RETRY, CONNECTION_RETRY, PROVIDER_ERROR, STREAM_FAIL]).snapshot()
+    item = subsystem(snap, "provider")
+    assert item["count"] == 4
+    assert item["kinds"] == {
+        "provider_retry": 1, "connection_retry": 1, "provider_error": 2,
+    }
+
+
+def test_services_host_state_tracks_verdicts():
+    snap = registry_with([SERVICES_DOWN, SERVICES_PROBE_FAIL, SERVICES_UP, SERVICES_THREAD]).snapshot()
+    services = snap["services"]
+    assert services["thread"] == "started"
+    host = services["hosts"][0]
+    assert host["status"] == "up"
+    assert (host["available"], host["unreachable"], host["probes"]) == (1, 1, 2)
+    assert host["availability_pct"] == 50.0
+    assert host["last_error"] == "ConnectionError"
+
+
+def test_services_down_stays_down():
+    snap = registry_with([SERVICES_UP, SERVICES_DOWN]).snapshot()
+    assert snap["services"]["hosts"][0]["status"] == "down"
+    assert snap["services"]["totals"] == {"hosts": 1, "up": 0, "down": 1}
+
+
+def test_load_balancing_view():
+    snap = registry_with([LB_STRATEGY, SLOT_STALE, SLOT_RENEW]).snapshot()
+    lb = snap["load_balancing"]
+    assert lb["strategy"] == "FirstAvailableOptimNWorkersStrategy"
+    assert lb["slot_warnings"] == {"lb_strategy": 1, "stale": 1, "renew": 1}
+
+
+def test_auth_counters():
+    snap = registry_with([AUTH_OK, AUTH_OK, AUTH_INVALID, AUTH_DENIED, AUTH_QUERY]).snapshot()
+    assert snap["auth"] == {"ok": 2, "invalid_key": 1, "denied": 1, "query_string": 1}
+
+
+def test_keep_alive_counters():
+    snap = registry_with([KEEP_ALIVE_SENT, KEEP_ALIVE_FAILED, KEEP_ALIVE_NO_PROVIDER]).snapshot()
+    assert snap["keep_alive"] == {"sent": 1, "request_failed": 1, "provider_not_found": 1}
+
+
+def test_startup_lines_kept():
+    snap = registry_with([GUNICORN, WAITRESS, AUTH_ENABLED]).snapshot()
+    whats = [item["what"] for item in snap["startup"]]
+    assert set(whats) == {"auth", "gunicorn", "waitress"}
+
+
+def test_incident_feed_gating():
+    registry = registry_with([AUTH_OK, GUNICORN, LB_STRATEGY, KEEP_ALIVE_SENT,
+                              FALLBACK, CHAIN_FAILURE])
+    snap = registry.snapshot()
+    kinds = [item["kind"] for item in snap["incidents"]]
+    # Counters-only kinds never reach the feed...
+    assert "auth" not in kinds
+    assert "startup" not in kinds
+    assert "lb_strategy" not in kinds
+    assert "keep_alive" not in kinds
+    # ...warnings and errors always do, newest first.
+    assert kinds[:2] == ["chain_failure", "fallback"]
+
+
+def test_incident_feed_keeps_warns_and_errors_only():
+    snap = registry_with([SERVICES_UP, SERVICES_DOWN]).snapshot()
+    assert [item["kind"] for item in snap["incidents"]] == ["services_status"]
+
+
+def test_compact_snapshot_bounded():
+    lines = [FALLBACK] * 500
+    # The SSE-attached snapshot travels a capped ticker; the on-demand view
+    # carries the whole retained feed.
+    snap = registry_with(lines).snapshot(detailed=False)
+    assert len(snap["incidents"]) <= 30
+    detailed = registry_with(lines).snapshot(detailed=True)
+    assert len(detailed["incidents"]) == 200
+
+
+def test_totals_and_clocks():
+    snap = registry_with([FALLBACK, CHAIN_FAILURE]).snapshot()
+    assert snap["totals"]["lines"] == 2
+    assert snap["totals"]["error"] == 1
+    assert snap["totals"]["warn"] == 1
+    assert snap["first_ts"] < snap["last_ts"]
+    assert snap["last_activity_epoch"] is not None
+
+
+# ------------------------------------------------------------- state wiring
+def test_dashboard_state_feeds_diagnostics():
+    state = DashboardState()
+    for number, line in enumerate(
+        [FALLBACK, CHAIN_FAILURE, SERVICES_DOWN, SERVICES_UP, LB_STRATEGY, AUTH_OK, KEEP_ALIVE_FAILED], 1
+    ):
+        state.add_raw_line(line)
+        state.add_request_line(line, line_no=number)
+    diagnostics = state.snapshot()["diagnostics"]
+    assert subsystem(diagnostics, "fallback")["count"] == 2
+    assert diagnostics["services"]["totals"]["hosts"] == 1
+    assert diagnostics["load_balancing"]["strategy"].endswith("Strategy")
+    assert diagnostics["keep_alive"]["request_failed"] == 1
+    # Compact: the feed is bounded, full detail behind /api/diagnostics.
+    assert len(diagnostics["incidents"]) <= 30

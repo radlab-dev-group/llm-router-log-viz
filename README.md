@@ -29,13 +29,13 @@ remembered):
 - **diagnostics** — everything else the log says about trouble: model
   fallbacks, provider retries, LLM services monitor, load-balancer worker
   slots, auth failures, keep-alive probe errors and server startup.
-- **codex_agent** — the Codex agent's own work, cut out of the *request bodies*
+- **codex_history** — one Codex agent's own work, cut out of the *request bodies*
   the router logs: a rail of agent sessions, and for one session the
   reconstructed history (prompts, reasoning, tool calls with their measured exit
   codes), the routing ribbon above it and the context/activity charts below. See
-  [Codex agent](#codex-agent-codex_agent).
+  [Codex history](#codex-history-codex_history).
 
-Per-tab details: [Tabs](#tabs) and [Codex agent](#codex-agent-codex_agent).
+Per-tab details: [Tabs](#tabs) and [Codex history](#codex-history-codex_history).
 
 ## Host availability view (live_monitor)
 
@@ -219,7 +219,7 @@ non-empty and every `from -> to` edge is present. Flags: `-o PATH`, `--gap S`
 (seconds between decisions), `--sessions N` (split the walk into N sessions).
 `tests/test_full_graph_log.py` pins the coverage (all nodes > 0, all 64 edges).
 
-## Codex agent (codex_agent)
+## Codex history (codex_history)
 
 The fifth data source is the **request body** itself. Every request the router
 logs under `llm_router_api.endpoints.endpoint_i:` carries the whole conversation
@@ -300,7 +300,7 @@ sessions in ~5 s. The whole `codex/` corpus (841 requests, 219 MB) takes ~40 s.
 
 ### The tab
 
-- **CODEX AGENT / SESSION RAIL** — one card per session: title, request
+- **CODEX HISTORY / SESSION RAIL** — one card per session: title, request
   count, `short_id`, `cwd`, time span, routing modes, command count, failures,
   runs. Sorted newest-first / by requests / by commands; free-text search over
   commands, item texts and session titles.
@@ -438,7 +438,7 @@ previous one.
 The frontend uses `EventSource` and appends only new lines; if `EventSource` is
 unavailable it falls back to polling `/api/state`.
 
-`/` and every static asset (`/style.css`, `/app.js`, `/codex_agent.js`) are
+`/` and every static asset (`/style.css`, `/app.js`, `/codex_history.js`) are
 answered with `Cache-Control: no-cache` (revalidated by `ETag`, so an unchanged
 file is a `304`). Without that directive browsers apply heuristic freshness and
 can pair a fresh `index.html` with a cached `app.js`/`style.css` — the tab bar
@@ -470,7 +470,7 @@ llm-router-log-viz/
     index.html
     style.css
     app.js
-    codex_agent.js          # the codex_agent tab
+    codex_history.js        # the codex_history tab
   tests/
     test_parser.py
     test_state.py

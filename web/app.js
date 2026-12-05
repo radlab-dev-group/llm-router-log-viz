@@ -62,14 +62,14 @@
     agentic_codex: document.getElementById("view-agentic_codex"),
     agentic_knowledge: document.getElementById("view-agentic_knowledge"),
     diagnostics: document.getElementById("view-diagnostics"),
-    codex_agent: document.getElementById("view-codex_agent"),
+    codex_history: document.getElementById("view-codex_history"),
   };
   const VIEW_DISPLAY = {
     live_monitor: "grid",
     agentic_codex: "block",
     agentic_knowledge: "grid",
     diagnostics: "grid",
-    codex_agent: "grid",
+    codex_history: "grid",
   };
   const modelGridEl = document.getElementById("model-grid");
   const hostGridEl = document.getElementById("host-grid");
@@ -859,13 +859,13 @@
 
 
   // ================================================================== tabs
-  const TABS = ["live_monitor", "agentic_codex", "agentic_knowledge", "diagnostics", "codex_agent"];
+  const TABS = ["live_monitor", "agentic_codex", "agentic_knowledge", "diagnostics", "codex_history"];
   const TAB_SUBS = {
     live_monitor: "live monitor",
     agentic_codex: "codex routing live view",
     agentic_knowledge: "agentic knowledge / worker",
     diagnostics: "router diagnostics",
-    codex_agent: "codex agent sessions from request payloads",
+    codex_history: "codex history from request payloads",
   };
   // Header chips belong to one tab each; the class is the only coupling, so a
   // new tab needs one element in index.html and one entry here.
@@ -873,7 +873,7 @@
     "codex-only": "agentic_codex",
     "knowledge-only": "agentic_knowledge",
     "diagnostics-only": "diagnostics",
-    "codex-agent-only": "codex_agent",
+    "codex-history-only": "codex_history",
   };
 
   let activeTab = "live_monitor";
@@ -935,11 +935,11 @@
       diagnosticsViewDirty = false;
       refreshDiagnosticsDetail(true);
     }
-    // The history tab is its own module (codex_agent.js) with its own
+    // The history tab is its own module (codex_history.js) with its own
     // endpoints and poller; the tab bar only tells it when it is on screen.
-    if (window.LRV_CODEX_AGENT) {
-      if (tab === "codex_agent") window.LRV_CODEX_AGENT.show();
-      else window.LRV_CODEX_AGENT.hide();
+    if (window.LRV_CODEX_HISTORY) {
+      if (tab === "codex_history") window.LRV_CODEX_HISTORY.show();
+      else window.LRV_CODEX_HISTORY.hide();
     }
     if (previousTab === "agentic_codex" && tab !== "agentic_codex" && replay.active) {
       // Replay drives the routing view only; leaving it returns to live.

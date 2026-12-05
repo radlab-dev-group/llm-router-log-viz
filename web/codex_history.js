@@ -1,5 +1,5 @@
 /*
- * codex_agent.js — the codex_agent tab.
+ * codex_history.js — the codex_history tab.
  *
  * The router logs every prepared request as an indented JSON body, so the
  * conversation the Codex CLI sent is already in the log: the prompt, the
@@ -61,7 +61,7 @@
     drawerTitle: document.getElementById("cx-drawer-title"),
     drawerBody: document.getElementById("cx-drawer-body"),
     drawerClose: document.getElementById("cx-drawer-close"),
-    count: document.getElementById("codex-agent-count"),
+    count: document.getElementById("codex-history-count"),
   };
 
   const state = {
@@ -843,9 +843,9 @@
     state.visible = false;
   }
 
-  window.LRV_CODEX_AGENT = { show, hide, select, jumpToStep, openStep };
+  window.LRV_CODEX_HISTORY = { show, hide, select, jumpToStep, openStep };
 
   // The tab bar may already be on this view (a stored hash) before this module
   // loaded, so take the first paint on our own.
-  if (LRV.isActive && LRV.isActive("codex_agent")) show();
+  if (LRV.isActive && LRV.isActive("codex_history")) show();
 })();

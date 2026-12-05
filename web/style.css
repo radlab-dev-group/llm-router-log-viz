@@ -564,21 +564,21 @@ body:not([data-tab="diagnostics"]) .status-row .meta.diagnostics-only { display:
   .kn-terminal, .diag-terminal { max-height: 280px; }
 }
 
-/* ------------------------------------------------------------ codex agent */
+/* ------------------------------------------------------------ codex history */
 /* The tab reconstructs an agent's work from the request bodies the router
    logged. Only the active tab is laid out, like every other view; the drawer is
-   outside <main> so the tab switch cannot hide it silently (codex_agent.js
+   outside <main> so the tab switch cannot hide it silently (codex_history.js
    closes it on hide()). */
-.codex-agent-view { display: none; }
-body[data-tab="codex_agent"] .codex-agent-view { display: grid; }
-body:not([data-tab="codex_agent"]) .status-row .meta.codex-agent-only { display: none; }
+.codex-history-view { display: none; }
+body[data-tab="codex_history"] .codex-history-view { display: grid; }
+body:not([data-tab="codex_history"]) .status-row .meta.codex-history-only { display: none; }
 
-.codex-agent-view {
+.codex-history-view {
   grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   padding: 14px 20px 20px;
 }
-.panel-codex-agent { min-height: 0; }
+.panel-codex-history { min-height: 0; }
 .cx-actions { flex-wrap: wrap; }
 .cx-search, .cx-sort {
   background: var(--panel-2); color: var(--fg); border: 1px solid var(--line);

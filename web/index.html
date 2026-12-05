@@ -6,7 +6,7 @@
   <title>LLM Router Log Viz</title>
   <!-- ?v= escapes the pre-tabs copies browsers still consider fresh; the
        server answers UI assets with Cache-Control: no-cache from now on. -->
-  <link rel="stylesheet" href="/style.css?v=codex-agent" />
+  <link rel="stylesheet" href="/style.css?v=codex-history" />
 </head>
 <body>
   <header class="topbar">
@@ -20,7 +20,7 @@
       <button type="button" class="tab" data-tab="agentic_codex">agentic_codex</button>
       <button type="button" class="tab" data-tab="agentic_knowledge">agentic_knowledge</button>
       <button type="button" class="tab" data-tab="diagnostics">diagnostics</button>
-      <button type="button" class="tab" data-tab="codex_agent">codex_agent</button>
+      <button type="button" class="tab" data-tab="codex_history">codex_history</button>
     </nav>
     <div class="status-row">
       <button type="button" class="pill pill-btn" id="replay-pill" title="Odtwarzanie historyczne krok po kroku (R)"><span class="dot"></span><span id="replay-text">REPLAY OFF</span></button>
@@ -31,7 +31,7 @@
       <div class="meta knowledge-only" id="kn-meta">knowledge: <span id="knowledge-count" class="mono">—</span></div>
       <div class="meta knowledge-only" id="kn-worker-meta">worker: <span id="knowledge-worker" class="mono">—</span></div>
       <div class="meta diagnostics-only" id="diag-meta">incidenty: <span id="diag-count" class="mono">—</span></div>
-      <div class="meta codex-agent-only" id="cx-meta">agenci: <span id="codex-agent-count" class="mono">—</span></div>
+      <div class="meta codex-history-only" id="cx-meta">agenci: <span id="codex-history-count" class="mono">—</span></div>
       <div class="meta codex-only" id="events-meta">events: <span id="event-count" class="mono">0</span></div>
       <div class="meta codex-only" id="last-meta">last: <span id="last-mode" class="mono">—</span></div>
       <div class="meta codex-only" id="req-meta">req: <span id="req-count" class="mono">0</span></div>
@@ -277,12 +277,12 @@
     </section>
   </main>
 
-  <!-- ========================================================= codex_agent -->
-  <main id="view-codex_agent" class="codex-agent-view">
-    <section class="panel panel-codex-agent">
+  <!-- ========================================================= codex_history -->
+  <main id="view-codex_history" class="codex-history-view">
+    <section class="panel panel-codex-history">
       <div class="panel-head">
         <div>
-          <div class="panel-title">CODEX AGENT</div>
+          <div class="panel-title">CODEX HISTORY</div>
           <div class="panel-sub">sesje agenta wycięte z payloadów requestów — co robił i jak router go routował</div>
         </div>
         <div class="panel-actions cx-actions">
@@ -324,7 +324,7 @@
       </div>
     </section>
 
-    <section class="panel panel-codex-agent">
+    <section class="panel panel-codex-history">
       <div class="panel-head">
         <div>
           <div class="panel-title">CONTEXT / ACTIVITY</div>
@@ -382,7 +382,7 @@
     </button>
   </div>
 
-  <script src="/app.js?v=codex-agent"></script>
-  <script src="/codex_agent.js?v=codex-agent"></script>
+  <script src="/app.js?v=codex-history"></script>
+  <script src="/codex_history.js?v=codex-history"></script>
 </body>
 </html>

@@ -318,8 +318,10 @@ sessions in ~5 s. The whole `codex/` corpus (841 requests, 219 MB) takes ~40 s.
 - **DRAWER** — deep-dive on one request (its raw payload, fetched from the byte
   offset) or one item (arguments, full text, output).
 - **Filters** — search, `bez aux` (hide title-generation/compaction-only
-  sessions), `tylko tury` (commands only, no reasoning or prose), `bez reasoning`
-  and `tylko błędy`.
+  sessions), `tylko tury` (commands only, no reasoning or prose), `tylko
+  wiadomości` (the prose only: prompts and assistant messages, without the
+  commands, their outputs or the reasoning — it un-toggles `tylko tury`, which
+  keeps exactly the other half), `bez reasoning` and `tylko błędy`.
 
 The tab polls `/api/conversations` every 2.5 s and the selected session's detail
 every 3 s; the SSE snapshot deliberately does not carry histories (the same split

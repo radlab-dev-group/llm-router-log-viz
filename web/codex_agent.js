@@ -54,6 +54,7 @@
     sort: document.getElementById("cx-sort"),
     noAux: document.getElementById("cx-no-aux"),
     turnsOnly: document.getElementById("cx-turns-only"),
+    messagesOnly: document.getElementById("cx-messages-only"),
     noReasoning: document.getElementById("cx-no-reasoning"),
     failedOnly: document.getElementById("cx-failed-only"),
     drawer: document.getElementById("cx-drawer"),
@@ -77,7 +78,10 @@
     lastDetailFetch: 0,
     sort: "recent",
     query: "",
-    flags: { noAux: false, turnsOnly: false, noReasoning: false, failedOnly: false },
+    flags: {
+      noAux: false, turnsOnly: false, messagesOnly: false,
+      noReasoning: false, failedOnly: false,
+    },
   };
 
   // ------------------------------------------------------------------ helpers
@@ -308,6 +312,9 @@
       state.seenPrompts.add(key);
     }
     if (entry.type === "message" && entry.role === "developer") return false;
+    // `tylko wiadomości`: the prose a request exchanged. A `function_call` carries
+    // its output, so this drops the commands, their results and the reasoning.
+    if (flags.messagesOnly && entry.type !== "message") return false;
     if (entry.type === "reasoning" && (flags.noReasoning || flags.turnsOnly)) return false;
     if (entry.type === "message" && entry.role === "assistant" && flags.turnsOnly) return false;
     if (entry.type === "function_call_output" || entry.type === "output") {
@@ -795,12 +802,21 @@
   }
   const flagBindings = [
     [els.noAux, "noAux"], [els.turnsOnly, "turnsOnly"],
+    [els.messagesOnly, "messagesOnly"],
     [els.noReasoning, "noReasoning"], [els.failedOnly, "failedOnly"],
   ];
+  // `tylko tury` keeps prompts and commands, `tylko wiadomości` keeps prompts and
+  // prose, so both checked at once empties the timeline: they un-toggle each other.
+  const EXCLUSIVE_FLAGS = { turnsOnly: "messagesOnly", messagesOnly: "turnsOnly" };
   for (const [element, flag] of flagBindings) {
     if (!element) continue;
     element.addEventListener("change", () => {
       state.flags[flag] = element.checked;
+      const rival = element.checked ? EXCLUSIVE_FLAGS[flag] : null;
+      if (rival && els[rival]) {
+        state.flags[rival] = false;
+        els[rival].checked = false;
+      }
       renderRail();
       renderTimeline();
     });

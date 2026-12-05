@@ -628,6 +628,27 @@ body:not([data-tab="codex_history"]) .status-row .meta.codex-history-only { disp
 .cx-session-stats .stat-value { font-size: 17px; }
 .cx-sources { display: flex; flex-wrap: wrap; gap: 4px; }
 
+/* The turn bar: one block per human instruction, wide as the share of requests
+   it ate. It sits above the routing ribbon because it is the coarser view. */
+
+.cx-turns-block { display: flex; flex-direction: column; gap: 4px; }
+.cx-turnbar { display: flex; gap: 3px; overflow-x: auto; padding-bottom: 2px; }
+.cx-turnbar-seg {
+  display: flex; flex-direction: column; gap: 3px; align-items: flex-start;
+  flex-basis: 0; min-width: 138px; text-align: left; cursor: pointer; font: inherit;
+  border: 1px solid var(--line); border-radius: var(--r); padding: 5px 8px;
+  background: linear-gradient(180deg, rgba(18,26,36,0.6), rgba(10,14,20,0.5));
+  color: var(--fg-dim);
+}
+.cx-turnbar-seg:hover { border-color: var(--mint-border); color: var(--fg-strong); }
+.cx-turnbar-seg.is-active { border-color: var(--mint-border); background: var(--mint-bg); }
+.cx-turnbar-n { font-size: 10px; color: var(--mint); letter-spacing: 0.04em; }
+.cx-turnbar-text {
+  font-size: 11.5px; color: var(--fg-strong); line-height: 1.25; width: 100%;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.cx-turnbar-stats { font-size: 10px; color: var(--fg-faint); white-space: nowrap; }
+
 .cx-ribbon-block { display: flex; flex-direction: column; gap: 4px; }
 .cx-ribbon {
   display: flex; flex-wrap: nowrap; gap: 2px; overflow-x: auto; padding-bottom: 4px;

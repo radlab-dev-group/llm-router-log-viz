@@ -9,9 +9,10 @@
  * de-duplicates the items by their stable id — this file renders that.
  *
  * Layout: a rail of sessions on the left, the reconstructed history in the
- * middle (turn headers, request dividers, tool calls with their measured exit
- * code), the routing ribbon on top and the context/activity charts below. The
- * drawer on the right deep-dives one request (raw payload) or one item.
+ * middle (a bar of turns, the routing ribbon, then the timeline itself: turn
+ * headers, request dividers, tool calls with their measured exit code), the
+ * context/activity charts below. The drawer on the right deep-dives one
+ * request (raw payload) or one item.
  *
  * It owns its own polling of /api/conversations: the SSE stream deliberately
  * does not carry histories, the same split /api/hosts and /api/knowledge use.
@@ -45,6 +46,7 @@
   const els = {
     rail: document.getElementById("cx-rail"),
     session: document.getElementById("cx-session"),
+    turnbar: document.getElementById("cx-turnbar"),
     ribbon: document.getElementById("cx-ribbon"),
     timeline: document.getElementById("cx-timeline"),
     charts: document.getElementById("cx-charts"),
@@ -88,6 +90,33 @@
   function clipText(text, cap) {
     const value = String(text == null ? "" : text);
     return value.length > cap ? `${value.slice(0, cap)}…` : value;
+  }
+
+  function fmtCount(value) {
+    const number = Number(value) || 0;
+    if (number >= 1e6) return `${(number / 1e6).toFixed(1)}M`;
+    if (number >= 1e3) return `${(number / 1e3).toFixed(1)}k`;
+    return String(number);
+  }
+
+  // Wall time of the commands themselves: a turn of `git log` and `cat` adds up
+  // to fractions of a second, a turn of pytest to minutes.
+  function fmtWall(seconds) {
+    if (!seconds) return "";
+    return seconds < 60 ? `${Number(seconds).toFixed(1)}s` : fmtDuration(seconds * 1000);
+  }
+
+  // A command's own report: exit code, wall time and the "Original token count"
+  // of its output — the last is what a 500 KB pytest dump costs the context.
+  // A nested output is folded into its call, an orphan one stands alone.
+  function commandSpend(detail) {
+    const sum = { wall: 0, tokens: 0 };
+    for (const entry of (detail || {}).entries || []) {
+      const output = entry.output || entry;
+      sum.wall += output.wall_s || 0;
+      sum.tokens += output.tokens || 0;
+    }
+    return sum;
   }
 
   function shortCwd(cwd) {
@@ -237,12 +266,15 @@
       return;
     }
     const row = detail.session || {};
+    const spend = commandSpend(detail);
     const tiles = [
       ["requesty", row.requests],
       ["runy", row.runs],
       ["tury", row.turns],
       ["komendy", row.commands],
       ["błędy", row.failed],
+      ["czas komend", spend.wall ? fmtWall(spend.wall) : "—"],
+      ["tokeny", spend.tokens ? fmtCount(spend.tokens) : "—"],
       ["itemy", row.items],
       ["rozkład", `${row.kb_total} KB`],
       ["zasięg", row.span_s != null ? fmtDuration(row.span_s * 1000) : "—"],
@@ -261,6 +293,124 @@
         ${tiles.map(([label, value]) => `<div class="stat-tile"><div class="stat-value">${esc(value == null ? "—" : value)}</div><div class="stat-label">${esc(label)}</div></div>`).join("")}
       </div>
       <div class="cx-sources">${(row.sources || []).map((name) => `<span class="cx-chip muted">${esc(name)}</span>`).join("")}</div>`;
+  }
+
+  // -------------------------------------------------------------------- turns
+  // A turn is the stretch of requests between two human instructions, which is
+  // how the agent's history is actually structured. The timeline below is one
+  // long list; this bar is its table of contents.
+  function epochOf(ts) {
+    const text = String(ts || "");
+    if (!text) return null;
+    const value = Date.parse(text.replace(" ", "T").replace(",", "."));
+    return Number.isNaN(value) ? null : value;
+  }
+
+  function stepSpend(detail) {
+    const map = new Map();
+    for (const entry of (detail || {}).entries || []) {
+      const output = entry.output || entry;
+      if (output.wall_s == null && output.tokens == null) continue;
+      const bucket = map.get(entry.step) || { wall: 0, tokens: 0 };
+      bucket.wall += output.wall_s || 0;
+      bucket.tokens += output.tokens || 0;
+      map.set(entry.step, bucket);
+    }
+    return map;
+  }
+
+  function turnGroups() {
+    const detail = state.detail || {};
+    const spend = stepSpend(detail);
+    const groups = [];
+    for (const step of detail.steps || []) {
+      // The server numbers a turn by a change of root_turn_id, so equal indices
+      // are consecutive requests and never merge across an intervening turn.
+      let group = groups[groups.length - 1];
+      if (!group || group.turn !== step.turn) {
+        group = {
+          turn: step.turn, first: step.seq, last: step.seq, requests: 0, commands: 0,
+          failed: 0, wall: 0, tokens: 0, modes: {}, prompt: "", start: step.ts, end: step.ts,
+        };
+        groups.push(group);
+      }
+      group.last = step.seq;
+      group.end = step.ts || group.end;
+      group.requests += 1;
+      group.commands += (step.tool_calls || {}).exec_command || 0;
+      for (const [code, count] of Object.entries(step.exits || {})) {
+        if (code !== "0" && code !== "none") group.failed += count;
+      }
+      const mode = step.mode || step.gold_label;
+      if (mode) group.modes[mode] = (group.modes[mode] || 0) + 1;
+      if (!group.prompt && step.prompt) group.prompt = step.prompt;
+      const bucket = spend.get(step.seq);
+      if (bucket) {
+        group.wall += bucket.wall;
+        group.tokens += bucket.tokens;
+      }
+    }
+    return groups;
+  }
+
+  function turnStats(group) {
+    const failed = group.failed ? ` · ${group.failed} ✗` : "";
+    const wall = fmtWall(group.wall);
+    return `${group.requests} req · ${group.commands} cmd${failed}${wall ? ` · ${wall}` : ""}`;
+  }
+
+  function renderTurns() {
+    if (!els.turnbar) return;
+    const groups = turnGroups();
+    if (!groups.length) {
+      els.turnbar.innerHTML = '<span class="muted">brak tur</span>';
+      return;
+    }
+    const busiest = Math.max(...groups.map((group) => group.requests), 1);
+    els.turnbar.innerHTML = groups.map((group, index) => {
+      // Width is the share of the session's requests, so a turn that ate the
+      // hour reads as a wide block and a one-request turn as a sliver.
+      const share = Math.max(12, Math.round((100 * group.requests) / busiest));
+      const from = epochOf(group.start);
+      const to = epochOf(group.end);
+      const span = from != null && to != null && to > from ? fmtDuration(to - from) : "";
+      const modes = Object.entries(group.modes).sort((a, b) => b[1] - a[1])
+        .map(([mode, count]) => `${mode} ${count}`).join(", ");
+      const title = [
+        `T${group.turn} · request #${group.first}–#${group.last}`,
+        span,
+        turnStats(group),
+        group.tokens ? `${fmtCount(group.tokens)} tok z wyników` : "",
+        modes,
+        group.prompt,
+      ].filter(Boolean).join(" · ");
+      return `<button type="button" class="cx-turnbar-seg${index ? "" : " is-active"}"
+          data-turn="${group.turn}" data-step="${group.first}" style="flex-grow:${share}"
+          title="${esc(title)}">
+        <span class="cx-turnbar-n mono">T${group.turn}</span>
+        <span class="cx-turnbar-text">${esc(clipText(group.prompt || "tura bez polecenia", 96))}</span>
+        <span class="cx-turnbar-stats mono">${esc(turnStats(group))}</span>
+      </button>`;
+    }).join("");
+  }
+
+  // Which turn owns the request under the reader's eye, so a session that
+  // scrolls for a minute keeps saying where in it we are.
+  function markActiveTurn() {
+    if (!els.turnbar || !els.timeline) return;
+    const nodes = els.timeline.querySelectorAll(".cx-step[data-step]");
+    if (!nodes.length) return;
+    const edge = els.timeline.getBoundingClientRect().top + 48;
+    let seq = parseInt(nodes[0].dataset.step, 10);
+    for (const node of nodes) {
+      if (node.getBoundingClientRect().top > edge) break;
+      seq = parseInt(node.dataset.step, 10);
+    }
+    const step = ((state.detail || {}).steps || []).find((candidate) => candidate.seq === seq);
+    for (const segment of els.turnbar.querySelectorAll(".cx-turnbar-seg")) {
+      const active = step != null && parseInt(segment.dataset.turn, 10) === step.turn;
+      segment.classList.toggle("is-active", active);
+    }
   }
 
   // ------------------------------------------------------------------- ribbon
@@ -680,6 +830,7 @@
 
   function renderDetail() {
     renderSessionHead();
+    renderTurns();
     renderRibbon();
     renderTimeline();
     renderCharts();
@@ -736,14 +887,18 @@
     refreshDetail(true);
   }
 
-  function jumpToStep(seq) {
-    if (!els.timeline) return;
+  function scrollToStep(seq) {
+    if (!els.timeline) return null;
     const target = els.timeline.querySelector(`.cx-step[data-step="${seq}"]`);
-    if (target) {
-      target.scrollIntoView({ block: "center", behavior: "smooth" });
-      target.classList.add("flash");
-      window.setTimeout(() => target.classList.remove("flash"), 1400);
-    }
+    if (!target) return null;
+    target.scrollIntoView({ block: "center", behavior: "smooth" });
+    target.classList.add("flash");
+    window.setTimeout(() => target.classList.remove("flash"), 1400);
+    return target;
+  }
+
+  function jumpToStep(seq) {
+    scrollToStep(seq);
     openStep(seq);
   }
 
@@ -775,6 +930,27 @@
     els.charts.addEventListener("click", (event) => {
       const bar = event.target.closest(".ctx-bar");
       if (bar) jumpToStep(parseInt(bar.dataset.step, 10));
+    });
+  }
+
+  if (els.turnbar) {
+    els.turnbar.addEventListener("click", (event) => {
+      const segment = event.target.closest(".cx-turnbar-seg");
+      if (!segment) return;
+      // Marked at once: a jump that lands inside the fold never fires a scroll.
+      for (const other of els.turnbar.querySelectorAll(".cx-turnbar-seg")) {
+        other.classList.toggle("is-active", other === segment);
+      }
+      scrollToStep(parseInt(segment.dataset.step, 10));
+    });
+  }
+
+  let turnTick = false;
+  if (els.timeline) {
+    els.timeline.addEventListener("scroll", () => {
+      if (turnTick) return;
+      turnTick = true;
+      window.requestAnimationFrame(() => { turnTick = false; markActiveTurn(); });
     });
   }
 

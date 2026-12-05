@@ -304,6 +304,10 @@ sessions in ~5 s. The whole `codex/` corpus (841 requests, 219 MB) takes ~40 s.
   count, `short_id`, `cwd`, time span, routing modes, command count, failures,
   runs. Sorted newest-first / by requests / by commands; free-text search over
   commands, item texts and session titles.
+- **TURN BAR** — one block per turn of the selected session, as wide as the share
+  of its requests the turn ate, carrying the prompt it answers plus that turn's
+  requests, commands, failures and command wall time. Click jumps to the turn's
+  first request; the block under the reader follows the scroll.
 - **ROUTING RIBBON** — one badge per request of the selected session, coloured by
   the mode the router picked, with the full decision in its tooltip
   (`mode · similarity · reason · evidence · memory · gold`). Click a badge to
@@ -317,6 +321,10 @@ sessions in ~5 s. The whole `codex/` corpus (841 requests, 219 MB) takes ~40 s.
   command exit codes.
 - **DRAWER** — deep-dive on one request (its raw payload, fetched from the byte
   offset) or one item (arguments, full text, output).
+- **Tiles** — requesty, runy, tury, komendy, błędy, `czas komend` (the sum of the
+  wall times the commands reported), `tokeny` (the sum of the `Original token
+  count` their outputs carried — what a 500 KB pytest dump costs the context),
+  itemy, rozkład and zasięg.
 - **Filters** — search, `bez aux` (hide title-generation/compaction-only
   sessions), `tylko tury` (commands only, no reasoning or prose), `tylko
   wiadomości` (the prose only: prompts and assistant messages, without the

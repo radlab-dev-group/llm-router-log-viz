@@ -76,7 +76,7 @@ class AppContext:
         payloads_dir: Optional[str] = None,
     ) -> None:
         self.log_path = str(Path(log_path).resolve())
-        # The agent-history corpus: a log file (or a directory of rotated logs)
+        # The codex-agent corpus: a log file (or a directory of rotated logs)
         # to scan for request bodies, and/or a directory of exported
         # codex_payload_NNN.json documents. Both are optional; the tail alone
         # still fills the index with whatever this log carries.

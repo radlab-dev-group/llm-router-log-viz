@@ -29,13 +29,13 @@ remembered):
 - **diagnostics** — everything else the log says about trouble: model
   fallbacks, provider retries, LLM services monitor, load-balancer worker
   slots, auth failures, keep-alive probe errors and server startup.
-- **agent_history** — the agent's own work, cut out of the *request bodies* the
-  router logs: a rail of agent sessions, and for one session the reconstructed
-  history (prompts, reasoning, tool calls with their measured exit codes), the
-  routing ribbon above it and the context/activity charts below. See
-  [Agent histories](#agent-histories-agent_history).
+- **codex_agent** — the Codex agent's own work, cut out of the *request bodies*
+  the router logs: a rail of agent sessions, and for one session the
+  reconstructed history (prompts, reasoning, tool calls with their measured exit
+  codes), the routing ribbon above it and the context/activity charts below. See
+  [Codex agent](#codex-agent-codex_agent).
 
-Per-tab details: [Tabs](#tabs) and [Agent histories](#agent-histories-agent_history).
+Per-tab details: [Tabs](#tabs) and [Codex agent](#codex-agent-codex_agent).
 
 ## Host availability view (live_monitor)
 
@@ -219,7 +219,7 @@ non-empty and every `from -> to` edge is present. Flags: `-o PATH`, `--gap S`
 (seconds between decisions), `--sessions N` (split the walk into N sessions).
 `tests/test_full_graph_log.py` pins the coverage (all nodes > 0, all 64 edges).
 
-## Agent histories (agent_history)
+## Codex agent (codex_agent)
 
 The fifth data source is the **request body** itself. Every request the router
 logs under `llm_router_api.endpoints.endpoint_i:` carries the whole conversation
@@ -300,7 +300,7 @@ sessions in ~5 s. The whole `codex/` corpus (841 requests, 219 MB) takes ~40 s.
 
 ### The tab
 
-- **AGENT HISTORIES / SESSION RAIL** — one card per session: title, request
+- **CODEX AGENT / SESSION RAIL** — one card per session: title, request
   count, `short_id`, `cwd`, time span, routing modes, command count, failures,
   runs. Sorted newest-first / by requests / by commands; free-text search over
   commands, item texts and session titles.
@@ -428,7 +428,7 @@ previous one.
 | `GET /api/events?after=<seq>&limit=<n>` | Retained routing decisions, oldest first (enriched with `host`/`status`/`duration_ms`, `seq`, `session`), for replay; `after` pages forward, `limit` caps page size |
 | `GET /api/knowledge` | Full agentic-knowledge view: recent feeds, worker entries, maintenance and failures |
 | `GET /api/diagnostics` | Full diagnostics view: the whole incident feed and per-host service detail |
-| `GET /api/conversations` | Agent-history session rail: one compact row per session, per-file block counters and the corpus-scan progress |
+| `GET /api/conversations` | Codex-agent session rail: one compact row per session, per-file block counters and the corpus-scan progress |
 | `GET /api/conversation/{session_id}` | One agent session: its steps, runs, the reconstructed item history and the charts |
 | `GET /api/conversation/{session_id}/request/{seq}/payload` | The raw request body behind one step, read back by byte offset (falling back to the body cache, then a rescan) |
 | `GET /api/stream` | Server-Sent Events: one `full` event, then `delta` events carrying only new lines and recomputed aggregates |
@@ -436,7 +436,7 @@ previous one.
 The frontend uses `EventSource` and appends only new lines; if `EventSource` is
 unavailable it falls back to polling `/api/state`.
 
-`/` and every static asset (`/style.css`, `/app.js`, `/agent_history.js`) are
+`/` and every static asset (`/style.css`, `/app.js`, `/codex_agent.js`) are
 answered with `Cache-Control: no-cache` (revalidated by `ETag`, so an unchanged
 file is a `304`). Without that directive browsers apply heuristic freshness and
 can pair a fresh `index.html` with a cached `app.js`/`style.css` — the tab bar
@@ -468,7 +468,7 @@ llm-router-log-viz/
     index.html
     style.css
     app.js
-    agent_history.js        # the agent_history tab
+    codex_agent.js          # the codex_agent tab
   tests/
     test_parser.py
     test_state.py

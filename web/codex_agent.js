@@ -1,5 +1,5 @@
 /*
- * agent_history.js — the agent_history tab.
+ * codex_agent.js — the codex_agent tab.
  *
  * The router logs every prepared request as an indented JSON body, so the
  * conversation the Codex CLI sent is already in the log: the prompt, the
@@ -43,24 +43,24 @@
   };
 
   const els = {
-    rail: document.getElementById("hist-rail"),
-    session: document.getElementById("hist-session"),
-    ribbon: document.getElementById("hist-ribbon"),
-    timeline: document.getElementById("hist-timeline"),
-    charts: document.getElementById("hist-charts"),
-    chartsNote: document.getElementById("hist-charts-note"),
-    note: document.getElementById("hist-note"),
-    search: document.getElementById("hist-search"),
-    sort: document.getElementById("hist-sort"),
-    noAux: document.getElementById("hist-no-aux"),
-    turnsOnly: document.getElementById("hist-turns-only"),
-    noReasoning: document.getElementById("hist-no-reasoning"),
-    failedOnly: document.getElementById("hist-failed-only"),
-    drawer: document.getElementById("hist-drawer"),
-    drawerTitle: document.getElementById("hist-drawer-title"),
-    drawerBody: document.getElementById("hist-drawer-body"),
-    drawerClose: document.getElementById("hist-drawer-close"),
-    count: document.getElementById("history-count"),
+    rail: document.getElementById("cx-rail"),
+    session: document.getElementById("cx-session"),
+    ribbon: document.getElementById("cx-ribbon"),
+    timeline: document.getElementById("cx-timeline"),
+    charts: document.getElementById("cx-charts"),
+    chartsNote: document.getElementById("cx-charts-note"),
+    note: document.getElementById("cx-note"),
+    search: document.getElementById("cx-search"),
+    sort: document.getElementById("cx-sort"),
+    noAux: document.getElementById("cx-no-aux"),
+    turnsOnly: document.getElementById("cx-turns-only"),
+    noReasoning: document.getElementById("cx-no-reasoning"),
+    failedOnly: document.getElementById("cx-failed-only"),
+    drawer: document.getElementById("cx-drawer"),
+    drawerTitle: document.getElementById("cx-drawer-title"),
+    drawerBody: document.getElementById("cx-drawer-body"),
+    drawerClose: document.getElementById("cx-drawer-close"),
+    count: document.getElementById("codex-agent-count"),
   };
 
   const state = {
@@ -99,7 +99,7 @@
   }
 
   function chip(label, cls) {
-    return `<span class="hist-chip${cls ? ` ${cls}` : ""}">${esc(label)}</span>`;
+    return `<span class="cx-chip${cls ? ` ${cls}` : ""}">${esc(label)}</span>`;
   }
 
   function barList(rows, key, cls) {
@@ -108,17 +108,17 @@
     return rows.map((row) => {
       const width = Math.max(2, Math.round(100 * (row.count || 0) / max));
       const label = row[key] == null ? "?" : row[key];
-      return `<div class="hist-bar${cls ? ` ${cls}` : ""}">
-        <span class="hist-bar-label mono">${esc(label)}</span>
-        <span class="hist-bar-track"><i style="width:${width}%"></i></span>
-        <span class="hist-bar-count mono">${row.count}${row.pct != null ? ` · ${row.pct}%` : ""}</span>
+      return `<div class="cx-bar${cls ? ` ${cls}` : ""}">
+        <span class="cx-bar-label mono">${esc(label)}</span>
+        <span class="cx-bar-track"><i style="width:${width}%"></i></span>
+        <span class="cx-bar-count mono">${row.count}${row.pct != null ? ` · ${row.pct}%` : ""}</span>
       </div>`;
     }).join("");
   }
 
   function kvRows(pairs) {
-    return `<div class="hist-kv">` + pairs.filter((pair) => pair[1] != null && pair[1] !== "").map(
-      ([key, value]) => `<div class="hist-kv-row"><span class="hist-kv-key">${esc(key)}</span><span class="hist-kv-val">${value}</span></div>`
+    return `<div class="cx-kv">` + pairs.filter((pair) => pair[1] != null && pair[1] !== "").map(
+      ([key, value]) => `<div class="cx-kv-row"><span class="cx-kv-key">${esc(key)}</span><span class="cx-kv-val">${value}</span></div>`
     ).join("") + `</div>`;
   }
 
@@ -159,17 +159,17 @@
       .map(([mode, count]) => `<span class="badge ${modeClass(mode)}">${esc(mode)} ${count}</span>`)
       .join("");
     const span = row.span_s != null ? ` · ${fmtDuration(row.span_s * 1000)}` : "";
-    return `<button type="button" class="hist-card${active}" data-session="${esc(row.id)}">
-      <div class="hist-card-head">
-        <span class="hist-card-title">${esc(row.title || row.cwd_name || "sesja bez polecenia")}</span>
-        <span class="hist-card-req mono">${row.requests} req</span>
+    return `<button type="button" class="cx-card${active}" data-session="${esc(row.id)}">
+      <div class="cx-card-head">
+        <span class="cx-card-title">${esc(row.title || row.cwd_name || "sesja bez polecenia")}</span>
+        <span class="cx-card-req mono">${row.requests} req</span>
       </div>
-      <div class="hist-card-sub mono">${esc(row.short_id)}${row.cwd_name ? ` · ${esc(row.cwd_name)}` : ""} · ${esc(clockOf(row.start_ts))}→${esc(clockOf(row.end_ts))}${span}</div>
-      <div class="hist-spark" title="kontekst: max ${row.peak_items} itemów">${sparkHtml(row.context)}</div>
-      <div class="hist-card-modes${goldOnly ? " is-gold" : ""}"
+      <div class="cx-card-sub mono">${esc(row.short_id)}${row.cwd_name ? ` · ${esc(row.cwd_name)}` : ""} · ${esc(clockOf(row.start_ts))}→${esc(clockOf(row.end_ts))}${span}</div>
+      <div class="cx-spark" title="kontekst: max ${row.peak_items} itemów">${sparkHtml(row.context)}</div>
+      <div class="cx-card-modes${goldOnly ? " is-gold" : ""}"
         title="${goldOnly ? "etykieta gold — router tego nie route'ował" : ""}">${
         modes || '<span class="muted">brak decyzji routera</span>'}</div>
-      <div class="hist-card-foot">
+      <div class="cx-card-foot">
         ${chip(`${row.commands} cmd`)}
         ${row.failed ? chip(`${row.failed} ✗`, "bad") : ""}
         ${chip(`${row.runs} run`)}
@@ -185,12 +185,12 @@
     if (!rows.length) {
       const index = state.index || {};
       const scanning = index.scanning;
-      els.rail.innerHTML = `<div class="hist-empty muted">${
+      els.rail.innerHTML = `<div class="cx-empty muted">${
         (index.files || []).length
           ? "brak sesji dla filtra"
           : (scanning && !scanning.done
             ? `skanowanie korpusu: ${scanning.files_done}/${scanning.files_total} plików…`
-            : "brak historii — uruchom z <span class='mono'>--conversations &lt;katalog&gt;</span>")
+            : "brak sesji — uruchom z <span class='mono'>--conversations &lt;katalog&gt;</span>")
       }</div>`;
       return;
     }
@@ -229,7 +229,7 @@
     if (!els.session) return;
     const detail = state.detail;
     if (!detail) {
-      els.session.innerHTML = '<div class="hist-empty muted">wybierz sesję z listy po lewej</div>';
+      els.session.innerHTML = '<div class="cx-empty muted">wybierz sesję z listy po lewej</div>';
       return;
     }
     const row = detail.session || {};
@@ -245,18 +245,18 @@
     ];
     const models = Object.entries(row.models || {}).map(([model, count]) => `${model} ×${count}`).join(", ");
     els.session.innerHTML = `
-      <div class="hist-session-head">
-        <div class="hist-session-title">${esc(row.title || "sesja bez polecenia")}</div>
-        <div class="hist-session-sub mono">
+      <div class="cx-session-head">
+        <div class="cx-session-title">${esc(row.title || "sesja bez polecenia")}</div>
+        <div class="cx-session-sub mono">
           <span>${esc(row.thread)}</span>${row.cwd ? ` · <span>${esc(row.cwd)}</span>` : ""}
           ${row.start_ts ? ` · <span>${esc(row.start_ts)} → ${esc(row.end_ts)}</span>` : ""}
           ${models ? ` · <span class="muted">${esc(models)}</span>` : ""}
         </div>
       </div>
-      <div class="stat-row hist-session-stats">
+      <div class="stat-row cx-session-stats">
         ${tiles.map(([label, value]) => `<div class="stat-tile"><div class="stat-value">${esc(value == null ? "—" : value)}</div><div class="stat-label">${esc(label)}</div></div>`).join("")}
       </div>
-      <div class="hist-sources">${(row.sources || []).map((name) => `<span class="hist-chip muted">${esc(name)}</span>`).join("")}</div>`;
+      <div class="cx-sources">${(row.sources || []).map((name) => `<span class="cx-chip muted">${esc(name)}</span>`).join("")}</div>`;
   }
 
   // ------------------------------------------------------------------- ribbon
@@ -293,7 +293,7 @@
         const cls = [modeClass(shown), gold ? "is-gold" : "",
           mode === "compaction" ? "is-compaction" : "",
           step.routed ? "" : "undecided"].join(" ");
-        return `<button type="button" class="hist-rib ${cls}" data-step="${step.seq}" title="${esc(title)}">${esc(abbr)}</button>`;
+        return `<button type="button" class="cx-rib ${cls}" data-step="${step.seq}" title="${esc(title)}">${esc(abbr)}</button>`;
       }).join("");
   }
 
@@ -327,43 +327,43 @@
 
   function entryHtml(entry) {
     if (entry.type === "message" && entry.role === "developer") {
-      return `<details class="hist-item dev" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
-        <summary><span class="hist-icon">▤</span> developer instructions
-          <span class="hist-chip muted">${entry.chars || (entry.text || "").length} znaków</span></summary>
+      return `<details class="cx-item dev" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
+        <summary><span class="cx-icon">▤</span> developer instructions
+          <span class="cx-chip muted">${entry.chars || (entry.text || "").length} znaków</span></summary>
         <pre class="mono">${esc(clipText(entry.text, TEXT_PREVIEW_CHARS))}</pre>
       </details>`;
     }
     if (entry.type === "message" && entry.role === "user") {
       const text = clipText(entry.text, PROMPT_CHARS);
       if (entry.is_prompt) {
-        return `<div class="hist-turn" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
-          <div class="hist-turn-head">
-            <span class="hist-turn-n">POLECENIE</span>
+        return `<div class="cx-turn" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
+          <div class="cx-turn-head">
+            <span class="cx-turn-n">POLECENIE</span>
             <span class="mono muted">request #${entry.step}</span>
           </div>
-          <div class="hist-turn-text">${esc(text)}</div>
+          <div class="cx-turn-text">${esc(text)}</div>
         </div>`;
       }
-      return `<div class="hist-item user" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
-        <div class="hist-item-head"><span class="hist-icon">👤</span><span class="hist-cmd">${esc(text)}</span></div>
+      return `<div class="cx-item user" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
+        <div class="cx-item-head"><span class="cx-icon">👤</span><span class="cx-cmd">${esc(text)}</span></div>
       </div>`;
     }
     if (entry.type === "message") {
-      return `<div class="hist-item assistant" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
-        <div class="hist-item-head"><span class="hist-icon">💬</span>
-          <span class="hist-text">${esc(clipText(entry.text, TEXT_PREVIEW_CHARS))}</span></div>
+      return `<div class="cx-item assistant" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
+        <div class="cx-item-head"><span class="cx-icon">💬</span>
+          <span class="cx-text">${esc(clipText(entry.text, TEXT_PREVIEW_CHARS))}</span></div>
       </div>`;
     }
     if (entry.type === "reasoning") {
-      return `<div class="hist-item reasoning" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
-        <div class="hist-item-head"><span class="hist-icon">🧠</span>
-          <span class="hist-text">${esc(clipText(entry.text, TEXT_PREVIEW_CHARS))}</span>
+      return `<div class="cx-item reasoning" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
+        <div class="cx-item-head"><span class="cx-icon">🧠</span>
+          <span class="cx-text">${esc(clipText(entry.text, TEXT_PREVIEW_CHARS))}</span>
           ${entry.encrypted ? chip("szyfrowane", "muted") : ""}</div>
       </div>`;
     }
     if (entry.type === "function_call") return toolHtml(entry);
     if (entry.type === "function_call_output" || entry.type === "output") return outputHtml(entry);
-    return `<div class="hist-item other"><span class="mono muted">${esc(entry.type)}</span></div>`;
+    return `<div class="cx-item other"><span class="mono muted">${esc(entry.type)}</span></div>`;
   }
 
   function toolHtml(entry) {
@@ -378,18 +378,18 @@
     chips.push(chip(`#${entry.step}`, "muted"));
     const text = out.text || "";
     const body = text
-      ? `<div class="hist-out"><pre class="mono">${esc(clipText(text, OUT_PREVIEW_CHARS))}</pre>
-           ${text.length > OUT_PREVIEW_CHARS ? '<span class="hist-more muted">pełny wynik w szuflzie</span>' : ""}</div>`
+      ? `<div class="cx-out"><pre class="mono">${esc(clipText(text, OUT_PREVIEW_CHARS))}</pre>
+           ${text.length > OUT_PREVIEW_CHARS ? '<span class="cx-more muted">pełny wynik w szuflzie</span>' : ""}</div>`
       : "";
     const icon = CATEGORY_ICON[entry.category] || "⚙";
-    return `<div class="hist-item tool cat-${esc(entry.category || "other")}${failed ? " bad" : ""}"
+    return `<div class="cx-item tool cat-${esc(entry.category || "other")}${failed ? " bad" : ""}"
         data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
-      <div class="hist-item-head">
-        <span class="hist-icon">${icon}</span>
-        <span class="hist-name mono">${esc(entry.name || entry.label || "tool")}</span>
-        <span class="hist-cmd mono">${esc(entry.summary || entry.cmd || "")}</span>
+      <div class="cx-item-head">
+        <span class="cx-icon">${icon}</span>
+        <span class="cx-name mono">${esc(entry.name || entry.label || "tool")}</span>
+        <span class="cx-cmd mono">${esc(entry.summary || entry.cmd || "")}</span>
         ${entry.cwd ? chip(shortCwd(entry.cwd), "muted") : ""}
-        <span class="hist-chips">${chips.join("")}</span>
+        <span class="cx-chips">${chips.join("")}</span>
       </div>
       ${body}
     </div>`;
@@ -403,14 +403,14 @@
     if (entry.tokens != null) chips.push(chip(`${entry.tokens} tok`));
     if (entry.lines != null) chips.push(chip(`${entry.lines} linii`, "muted"));
     chips.push(chip(`#${entry.step}`, "muted"));
-    return `<div class="hist-item tool cat-other${failed ? " bad" : ""}"
+    return `<div class="cx-item tool cat-other${failed ? " bad" : ""}"
         data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
-      <div class="hist-item-head">
-        <span class="hist-icon">⤷</span>
-        <span class="hist-name mono">wynik</span>
-        <span class="hist-chips">${chips.join("")}</span>
+      <div class="cx-item-head">
+        <span class="cx-icon">⤷</span>
+        <span class="cx-name mono">wynik</span>
+        <span class="cx-chips">${chips.join("")}</span>
       </div>
-      <div class="hist-out"><pre class="mono">${esc(clipText(entry.text || "", OUT_PREVIEW_CHARS))}</pre></div>
+      <div class="cx-out"><pre class="mono">${esc(clipText(entry.text || "", OUT_PREVIEW_CHARS))}</pre></div>
     </div>`;
   }
 
@@ -436,19 +436,19 @@
       ? `<span class="badge ${modeClass(mode || gold)}${gold ? " is-gold" : ""}"`
         + `${gold ? ' title="etykieta gold — router tego requestu nie route\'ował"' : ""}>${esc(mode || gold)}</span>`
       : '<span class="badge mode-unknown">brak decyzji</span>';
-    return `<div class="hist-step" data-kind="step" data-step="${step.seq}">
-      <span class="hist-step-n mono">#${step.seq}</span>
-      <span class="hist-step-ts mono">${esc(step.short_ts)}</span>
+    return `<div class="cx-step" data-kind="step" data-step="${step.seq}">
+      <span class="cx-step-n mono">#${step.seq}</span>
+      <span class="cx-step-ts mono">${esc(step.short_ts)}</span>
       ${badge}
       ${chips.join("")}
-      <span class="hist-step-src mono muted">${esc(step.source_name)}:${step.line}</span>
-      <span class="hist-step-run muted">run ${step.run} · turn ${step.turn}</span>
+      <span class="cx-step-src mono muted">${esc(step.source_name)}:${step.line}</span>
+      <span class="cx-step-run muted">run ${step.run} · turn ${step.turn}</span>
     </div>`;
   }
 
   function batchLabel(step) {
-    if (step.seq === 1) return '<div class="hist-batch">kontekst startowy</div>';
-    return `<div class="hist-batch">↳ reakcja po request #${step.seq - 1}</div>`;
+    if (step.seq === 1) return '<div class="cx-batch">kontekst startowy</div>';
+    return `<div class="cx-batch">↳ reakcja po request #${step.seq - 1}</div>`;
   }
 
   function renderTimeline() {
@@ -456,7 +456,7 @@
     const detail = state.detail;
     state.textIndex = new Map();
     if (!detail || !(detail.steps || []).length) {
-      els.timeline.innerHTML = '<div class="hist-empty muted">wybierz sesję z listy po lewej</div>';
+      els.timeline.innerHTML = '<div class="cx-empty muted">wybierz sesję z listy po lewej</div>';
       return;
     }
     state.seenPrompts = new Set();
@@ -489,7 +489,7 @@
     const detail = state.detail;
     const charts = (detail || {}).charts;
     if (!charts) {
-      els.charts.innerHTML = '<div class="hist-empty muted">brak wybranej sesji</div>';
+      els.charts.innerHTML = '<div class="cx-empty muted">brak wybranej sesji</div>';
       if (els.chartsNote) els.chartsNote.textContent = "";
       return;
     }
@@ -503,25 +503,25 @@
         style="height:${height}%" data-step="${point.seq}" title="${esc(title)}"></i>`;
     }).join("");
     els.charts.innerHTML = `
-      <div class="hist-chart hist-chart-wide">
+      <div class="cx-chart cx-chart-wide">
         <div class="section-label">KONTEKST NA REQUEST (itemy)${
           charts.context_stride > 1 ? ` · co ${charts.context_stride}. request` : ""}</div>
-        <div class="hist-ctx">${bars}</div>
-        <div class="hist-ctx-legend muted">wysokość = liczba itemów w requestcie · klik = skok do requesta · jasny słupek = compaction</div>
+        <div class="cx-ctx">${bars}</div>
+        <div class="cx-ctx-legend muted">wysokość = liczba itemów w requestcie · klik = skok do requesta · jasny słupek = compaction</div>
       </div>
-      <div class="hist-chart">
+      <div class="cx-chart">
         <div class="section-label">TRYB YROUTERA</div>
         ${barList(charts.modes, "mode", "mode")}
       </div>
-      <div class="hist-chart">
+      <div class="cx-chart">
         <div class="section-label">NARZĘDZIA</div>
         ${barList(charts.tools, "name")}
       </div>
-      <div class="hist-chart">
+      <div class="cx-chart">
         <div class="section-label">TYP KOMEND</div>
         ${barList(charts.categories, "category")}
       </div>
-      <div class="hist-chart">
+      <div class="cx-chart">
         <div class="section-label">KODY WYJŚCIA KOMEND</div>
         ${barList(charts.exits, "code")}
       </div>`;
@@ -576,10 +576,10 @@
     openDrawer(
       `REQUEST #${seq} · ${step.short_ts}`,
       kvRows(stepPairs(step))
-        + (step.prompt ? `<div class="hist-block"><div class="section-label">polecenie</div><div class="hist-block-text">${esc(clipText(step.prompt, 1200))}</div></div>` : "")
-        + `<button type="button" class="hist-btn" data-act="payload" data-step="${seq}">`
+        + (step.prompt ? `<div class="cx-block"><div class="section-label">polecenie</div><div class="cx-block-text">${esc(clipText(step.prompt, 1200))}</div></div>` : "")
+        + `<button type="button" class="cx-btn" data-act="payload" data-step="${seq}">`
         + `${cached ? "ukryj surowy payload" : "pobierz surowy payload"}</button>`
-        + `<div class="hist-payload" data-payload="${seq}">${cached ? payloadHtml(cached) : ""}</div>`,
+        + `<div class="cx-payload" data-payload="${seq}">${cached ? payloadHtml(cached) : ""}</div>`,
       "step",
       seq,
     );
@@ -599,14 +599,14 @@
       ["itemy input", String((payload.input || []).length)],
       ["narzędzia", esc((body.tools || []).join(", "))],
     ])
-      + `<details class="hist-block"><summary>instrukcje (${instructions.length} znaków)</summary>`
+      + `<details class="cx-block"><summary>instrukcje (${instructions.length} znaków)</summary>`
       + `<pre class="mono">${esc(instructions)}</pre></details>`
-      + `<details class="hist-block"><summary>payload JSON</summary>`
-      + `<pre class="mono hist-json">${esc(JSON.stringify(shown, null, 1))}</pre></details>`;
+      + `<details class="cx-block"><summary>payload JSON</summary>`
+      + `<pre class="mono cx-json">${esc(JSON.stringify(shown, null, 1))}</pre></details>`;
   }
 
   function togglePayload(seq) {
-    const holder = els.drawerBody.querySelector(`.hist-payload[data-payload="${seq}"]`);
+    const holder = els.drawerBody.querySelector(`.cx-payload[data-payload="${seq}"]`);
     if (!holder) return;
     const cached = state.payloads[seq];
     if (cached) {
@@ -649,7 +649,7 @@
       ["item id", `<span class="mono">${esc(entry.id || "-")}</span>`],
     ];
     const args = entry.args && Object.keys(entry.args).length
-      ? `<div class="hist-block"><div class="section-label">argumenty</div>`
+      ? `<div class="cx-block"><div class="section-label">argumenty</div>`
         + `<pre class="mono">${esc(JSON.stringify(entry.args, null, 1))}</pre></div>`
       : "";
     const text = out.text || entry.text || "";
@@ -657,7 +657,7 @@
       title,
       kvRows(pairs) + args
         + (text
-          ? `<div class="hist-block"><div class="section-label">pełen tekst / wynik</div>`
+          ? `<div class="cx-block"><div class="section-label">pełen tekst / wynik</div>`
             + `<pre class="mono">${esc(text)}</pre></div>`
           : ""),
       "item",
@@ -731,7 +731,7 @@
 
   function jumpToStep(seq) {
     if (!els.timeline) return;
-    const target = els.timeline.querySelector(`.hist-step[data-step="${seq}"]`);
+    const target = els.timeline.querySelector(`.cx-step[data-step="${seq}"]`);
     if (target) {
       target.scrollIntoView({ block: "center", behavior: "smooth" });
       target.classList.add("flash");
@@ -743,7 +743,7 @@
   // ------------------------------------------------------------------ events
   if (els.rail) {
     els.rail.addEventListener("click", (event) => {
-      const card = event.target.closest(".hist-card");
+      const card = event.target.closest(".cx-card");
       if (card && card.dataset.session) select(card.dataset.session);
     });
   }
@@ -759,7 +759,7 @@
 
   if (els.ribbon) {
     els.ribbon.addEventListener("click", (event) => {
-      const rib = event.target.closest(".hist-rib");
+      const rib = event.target.closest(".cx-rib");
       if (rib) jumpToStep(parseInt(rib.dataset.step, 10));
     });
   }
@@ -827,9 +827,9 @@
     state.visible = false;
   }
 
-  window.LRV_HISTORY = { show, hide, select, jumpToStep, openStep };
+  window.LRV_CODEX_AGENT = { show, hide, select, jumpToStep, openStep };
 
   // The tab bar may already be on this view (a stored hash) before this module
   // loaded, so take the first paint on our own.
-  if (LRV.isActive && LRV.isActive("agent_history")) show();
+  if (LRV.isActive && LRV.isActive("codex_agent")) show();
 })();

@@ -1,4 +1,4 @@
-"""Agent histories recovered from logged request bodies.
+"""Codex agent histories recovered from logged request bodies.
 
 llm-router logs every prepared ``v1/responses`` request as an indented JSON
 body, so the conversation the Codex CLI sent -- developer instructions, the

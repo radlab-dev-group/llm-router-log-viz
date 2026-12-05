@@ -4,6 +4,7 @@ from collections import Counter, deque
 from typing import Dict, List, Optional
 
 from .events import RouterEventLog, parse_ts_epoch
+from .conversations import ConversationIndex
 from .diagnostics import DiagnosticsRegistry
 from .hosts import STALE_AFTER_S, HostRegistry
 from .knowledge import KnowledgeRegistry
@@ -52,6 +53,10 @@ class DashboardState:
         # telemetry and the "everything else that goes wrong" diagnostics.
         self.knowledge = KnowledgeRegistry()
         self.diagnostics = DiagnosticsRegistry()
+        # One more reader of the same stream: the request bodies the router logs
+        # carry the whole agent conversation, so the tail feeds the history index
+        # as well. Its detail lives behind /api/conversations, not in the stream.
+        self.conversations = ConversationIndex()
 
     # ----------------------------------------------------------------- raw
     def add_raw_line(self, line: str) -> None:
@@ -146,6 +151,7 @@ class DashboardState:
         self.hosts.ingest(line, line_no=line_no)
         self.knowledge.ingest(line, line_no=line_no)
         self.diagnostics.ingest(line, line_no=line_no)
+        self.conversations.ingest_line(line, line_no=line_no)
         result = self.requests.ingest(line, line_no=line_no)
         if result is None:
             return None

@@ -1,0 +1,835 @@
+/*
+ * agent_history.js — the agent_history tab.
+ *
+ * The router logs every prepared request as an indented JSON body, so the
+ * conversation the Codex CLI sent is already in the log: the prompt, the
+ * reasoning, the assistant messages, the tool calls and their outputs. The
+ * server turns those bodies into sessions (one per `client_metadata.thread_id`),
+ * chains them into runs (a request whose input extends the previous one) and
+ * de-duplicates the items by their stable id — this file renders that.
+ *
+ * Layout: a rail of sessions on the left, the reconstructed history in the
+ * middle (turn headers, request dividers, tool calls with their measured exit
+ * code), the routing ribbon on top and the context/activity charts below. The
+ * drawer on the right deep-dives one request (raw payload) or one item.
+ *
+ * It owns its own polling of /api/conversations: the SSE stream deliberately
+ * does not carry histories, the same split /api/hosts and /api/knowledge use.
+ */
+(() => {
+  "use strict";
+
+  const LRV = window.LRV || {};
+  const esc = (value) => LRV.esc ? LRV.esc(value) : String(value == null ? "" : value);
+  const modeClass = (mode) => (LRV.modeClass ? LRV.modeClass(mode) : `mode-${mode || "unknown"}`);
+  const fmtDuration = (ms) => (LRV.fmtDuration ? LRV.fmtDuration(ms) : `${Math.round((ms || 0) / 1000)}s`);
+
+  const INDEX_FETCH_MS = 2500;
+  const DETAIL_FETCH_MS = 3000;
+  const MAX_RAIL_CARDS = 250;
+  const RIBBON_MAX = 400;
+  // Text caps for the timeline itself; the drawer always shows the whole item.
+  const OUT_PREVIEW_CHARS = 2400;
+  const TEXT_PREVIEW_CHARS = 1200;
+  const PROMPT_CHARS = 1200;
+
+  const MODE_ABBR = {
+    plan: "pla", implement: "imp", review: "rev", debug: "dbg", test: "tst",
+    git_review: "git", aux_title: "aux", compaction: "cmp",
+  };
+  const CATEGORY_ICON = {
+    patch: "✎", test: "✓", git: "", explore: "⌕", read: "▤", run: "▶",
+    other: "·", tool: "⚙",
+  };
+
+  const els = {
+    rail: document.getElementById("hist-rail"),
+    session: document.getElementById("hist-session"),
+    ribbon: document.getElementById("hist-ribbon"),
+    timeline: document.getElementById("hist-timeline"),
+    charts: document.getElementById("hist-charts"),
+    chartsNote: document.getElementById("hist-charts-note"),
+    note: document.getElementById("hist-note"),
+    search: document.getElementById("hist-search"),
+    sort: document.getElementById("hist-sort"),
+    noAux: document.getElementById("hist-no-aux"),
+    turnsOnly: document.getElementById("hist-turns-only"),
+    noReasoning: document.getElementById("hist-no-reasoning"),
+    failedOnly: document.getElementById("hist-failed-only"),
+    drawer: document.getElementById("hist-drawer"),
+    drawerTitle: document.getElementById("hist-drawer-title"),
+    drawerBody: document.getElementById("hist-drawer-body"),
+    drawerClose: document.getElementById("hist-drawer-close"),
+    count: document.getElementById("history-count"),
+  };
+
+  const state = {
+    visible: false,
+    index: null,
+    detail: null,
+    detailKey: "",
+    sessionId: null,
+    drawer: null,
+    payloads: {},        // seq -> raw request body already fetched
+    seenPrompts: new Set(),
+    textIndex: new Map(),
+    lastIndexFetch: 0,
+    lastDetailFetch: 0,
+    sort: "recent",
+    query: "",
+    flags: { noAux: false, turnsOnly: false, noReasoning: false, failedOnly: false },
+  };
+
+  // ------------------------------------------------------------------ helpers
+  function clipText(text, cap) {
+    const value = String(text == null ? "" : text);
+    return value.length > cap ? `${value.slice(0, cap)}…` : value;
+  }
+
+  function shortCwd(cwd) {
+    if (!cwd) return "";
+    const parts = String(cwd).split("/").filter(Boolean);
+    return parts.slice(-2).join("/");
+  }
+
+  function clockOf(ts) {
+    if (!ts) return "—";
+    const parts = String(ts).split(" ");
+    return (parts[1] || parts[0] || "—").slice(0, 8);
+  }
+
+  function chip(label, cls) {
+    return `<span class="hist-chip${cls ? ` ${cls}` : ""}">${esc(label)}</span>`;
+  }
+
+  function barList(rows, key, cls) {
+    if (!rows || !rows.length) return '<div class="muted">brak danych</div>';
+    const max = Math.max(...rows.map((row) => row.count || 0), 1);
+    return rows.map((row) => {
+      const width = Math.max(2, Math.round(100 * (row.count || 0) / max));
+      const label = row[key] == null ? "?" : row[key];
+      return `<div class="hist-bar${cls ? ` ${cls}` : ""}">
+        <span class="hist-bar-label mono">${esc(label)}</span>
+        <span class="hist-bar-track"><i style="width:${width}%"></i></span>
+        <span class="hist-bar-count mono">${row.count}${row.pct != null ? ` · ${row.pct}%` : ""}</span>
+      </div>`;
+    }).join("");
+  }
+
+  function kvRows(pairs) {
+    return `<div class="hist-kv">` + pairs.filter((pair) => pair[1] != null && pair[1] !== "").map(
+      ([key, value]) => `<div class="hist-kv-row"><span class="hist-kv-key">${esc(key)}</span><span class="hist-kv-val">${value}</span></div>`
+    ).join("") + `</div>`;
+  }
+
+  // ---------------------------------------------------------------------- rail
+  function visibleSessions() {
+    const rows = ((state.index || {}).sessions || []).filter((row) => {
+      if (state.flags.noAux && row.aux_only) return false;
+      if (!state.query) return true;
+      const haystack = [row.title, row.cwd, row.thread, (row.sources || []).join(" ")]
+        .join(" ").toLowerCase();
+      return haystack.includes(state.query);
+    });
+    const sorters = {
+      recent: (a, b) => (b.end_epoch || 0) - (a.end_epoch || 0),
+      requests: (a, b) => b.requests - a.requests,
+      tools: (a, b) => (b.commands || 0) - (a.commands || 0),
+    };
+    return rows.sort(sorters[state.sort] || sorters.recent).slice(0, MAX_RAIL_CARDS);
+  }
+
+  function sparkHtml(values) {
+    const series = (values || []).slice(-70);
+    if (!series.length) return "";
+    const max = Math.max(...series, 1);
+    return series.map((value) =>
+      `<i style="height:${Math.max(8, Math.round(100 * (value || 0) / max))}%"></i>`).join("");
+  }
+
+  function railCard(row) {
+    const active = row.id === state.sessionId ? " active" : "";
+    // A session built from the gold export has no mode the router picked, only
+    // the evaluation's label -- drawn dashed so the two never read the same.
+    const decided = Object.entries(row.modes || {});
+    const goldOnly = !decided.length && Object.keys(row.gold_modes || {}).length > 0;
+    const modes = (decided.length ? decided : Object.entries(row.gold_modes || {}))
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+      .map(([mode, count]) => `<span class="badge ${modeClass(mode)}">${esc(mode)} ${count}</span>`)
+      .join("");
+    const span = row.span_s != null ? ` · ${fmtDuration(row.span_s * 1000)}` : "";
+    return `<button type="button" class="hist-card${active}" data-session="${esc(row.id)}">
+      <div class="hist-card-head">
+        <span class="hist-card-title">${esc(row.title || row.cwd_name || "sesja bez polecenia")}</span>
+        <span class="hist-card-req mono">${row.requests} req</span>
+      </div>
+      <div class="hist-card-sub mono">${esc(row.short_id)}${row.cwd_name ? ` · ${esc(row.cwd_name)}` : ""} · ${esc(clockOf(row.start_ts))}→${esc(clockOf(row.end_ts))}${span}</div>
+      <div class="hist-spark" title="kontekst: max ${row.peak_items} itemów">${sparkHtml(row.context)}</div>
+      <div class="hist-card-modes${goldOnly ? " is-gold" : ""}"
+        title="${goldOnly ? "etykieta gold — router tego nie route'ował" : ""}">${
+        modes || '<span class="muted">brak decyzji routera</span>'}</div>
+      <div class="hist-card-foot">
+        ${chip(`${row.commands} cmd`)}
+        ${row.failed ? chip(`${row.failed} ✗`, "bad") : ""}
+        ${chip(`${row.runs} run`)}
+        ${chip(`${row.turns} tur`)}
+        ${chip(`${(row.sources || []).length} plików`, "muted")}
+      </div>
+    </button>`;
+  }
+
+  function renderRail() {
+    if (!els.rail) return;
+    const rows = visibleSessions();
+    if (!rows.length) {
+      const index = state.index || {};
+      const scanning = index.scanning;
+      els.rail.innerHTML = `<div class="hist-empty muted">${
+        (index.files || []).length
+          ? "brak sesji dla filtra"
+          : (scanning && !scanning.done
+            ? `skanowanie korpusu: ${scanning.files_done}/${scanning.files_total} plików…`
+            : "brak historii — uruchom z <span class='mono'>--conversations &lt;katalog&gt;</span>")
+      }</div>`;
+      return;
+    }
+    els.rail.innerHTML = rows.map(railCard).join("");
+  }
+
+  function renderNote() {
+    if (!els.note) return;
+    const index = state.index || {};
+    const parts = [];
+    if (index.conversations_path) parts.push(`korpus: ${index.conversations_path}`);
+    if (index.payloads_dir) parts.push(`payloady: ${index.payloads_dir}`);
+    if (index.log_path) parts.push(`live: ${String(index.log_path).split("/").pop()}`);
+    parts.push(`${(index.files || []).length} plików`);
+    const reader = index.reader || {};
+    if (reader.blocks || reader.dropped || reader.truncated) {
+      parts.push(`bloki: ${reader.blocks} (${reader.dropped} przerwane, ${reader.truncated} ucięte)`);
+    }
+    els.note.textContent = parts.join(" · ");
+  }
+
+  function renderHeaderChip() {
+    if (!els.count) return;
+    const index = state.index || {};
+    const totals = index.totals || {};
+    const scanning = index.scanning;
+    if (scanning && !scanning.done) {
+      els.count.textContent = `skan ${scanning.files_done}/${scanning.files_total}`;
+      return;
+    }
+    els.count.textContent = `${totals.sessions || 0} sesji / ${totals.requests || 0} req`;
+  }
+
+  // ------------------------------------------------------------ session head
+  function renderSessionHead() {
+    if (!els.session) return;
+    const detail = state.detail;
+    if (!detail) {
+      els.session.innerHTML = '<div class="hist-empty muted">wybierz sesję z listy po lewej</div>';
+      return;
+    }
+    const row = detail.session || {};
+    const tiles = [
+      ["requesty", row.requests],
+      ["runy", row.runs],
+      ["tury", row.turns],
+      ["komendy", row.commands],
+      ["błędy", row.failed],
+      ["itemy", row.items],
+      ["rozkład", `${row.kb_total} KB`],
+      ["zasięg", row.span_s != null ? fmtDuration(row.span_s * 1000) : "—"],
+    ];
+    const models = Object.entries(row.models || {}).map(([model, count]) => `${model} ×${count}`).join(", ");
+    els.session.innerHTML = `
+      <div class="hist-session-head">
+        <div class="hist-session-title">${esc(row.title || "sesja bez polecenia")}</div>
+        <div class="hist-session-sub mono">
+          <span>${esc(row.thread)}</span>${row.cwd ? ` · <span>${esc(row.cwd)}</span>` : ""}
+          ${row.start_ts ? ` · <span>${esc(row.start_ts)} → ${esc(row.end_ts)}</span>` : ""}
+          ${models ? ` · <span class="muted">${esc(models)}</span>` : ""}
+        </div>
+      </div>
+      <div class="stat-row hist-session-stats">
+        ${tiles.map(([label, value]) => `<div class="stat-tile"><div class="stat-value">${esc(value == null ? "—" : value)}</div><div class="stat-label">${esc(label)}</div></div>`).join("")}
+      </div>
+      <div class="hist-sources">${(row.sources || []).map((name) => `<span class="hist-chip muted">${esc(name)}</span>`).join("")}</div>`;
+  }
+
+  // ------------------------------------------------------------------- ribbon
+  function renderRibbon() {
+    if (!els.ribbon) return;
+    const steps = (state.detail || {}).steps || [];
+    if (!steps.length) {
+      els.ribbon.innerHTML = '<span class="muted">brak decyzji</span>';
+      return;
+    }
+    const stride = Math.max(1, Math.ceil(steps.length / RIBBON_MAX));
+    els.ribbon.innerHTML = steps
+      .filter((_, index) => index % stride === 0)
+      .map((step) => {
+        const mode = step.mode || "";
+        // The gold export labels requests the router never routed, so the badge
+        // falls back to the evaluation label (drawn dashed, not as a verdict).
+        const gold = mode ? "" : (step.gold_label || "");
+        const shown = mode || gold;
+        // The parser writes "-" for a field the decision did not carry.
+        const val = (value) => (value == null || value === "" || value === "-" ? "" : value);
+        const title = [
+          `#${step.seq}`, step.short_ts,
+          shown || "brak decyzji",
+          val(step.layer) && `warstwa ${val(step.layer)}`,
+          step.similarity != null && `sim ${step.similarity}`,
+          val(step.reason) && `powód ${val(step.reason)}`,
+          val(step.evidence) && `dowód ${val(step.evidence)}`,
+          val(step.memory) && `memory ${val(step.memory)}`,
+          val(step.gold_label) && `gold ${val(step.gold_label)}`,
+          val(step.recorded_mode) && `zapisano ${val(step.recorded_mode)}`,
+        ].filter(Boolean).join(" · ");
+        const abbr = MODE_ABBR[shown] || (shown ? shown.slice(0, 3) : "·");
+        const cls = [modeClass(shown), gold ? "is-gold" : "",
+          mode === "compaction" ? "is-compaction" : "",
+          step.routed ? "" : "undecided"].join(" ");
+        return `<button type="button" class="hist-rib ${cls}" data-step="${step.seq}" title="${esc(title)}">${esc(abbr)}</button>`;
+      }).join("");
+  }
+
+  // ---------------------------------------------------------------- timeline
+  function keepEntry(entry) {
+    const flags = state.flags;
+    if (entry.type === "message" && entry.is_prompt) {
+      // A compaction re-sends the whole prompt history; the reader has already
+      // seen those turns, so only the first occurrence heads a turn block.
+      const key = `prompt:${(entry.text || "").slice(0, 120)}`;
+      if (state.seenPrompts.has(key)) return false;
+      state.seenPrompts.add(key);
+    }
+    if (entry.type === "message" && entry.role === "developer") return false;
+    if (entry.type === "reasoning" && (flags.noReasoning || flags.turnsOnly)) return false;
+    if (entry.type === "message" && entry.role === "assistant" && flags.turnsOnly) return false;
+    if (entry.type === "function_call_output" || entry.type === "output") {
+      if (flags.failedOnly && !(entry.exit_code != null && entry.exit_code !== 0)) return false;
+    }
+    if (entry.type === "function_call" && flags.failedOnly) {
+      const exit = (entry.output || {}).exit_code;
+      if (!(exit != null && exit !== 0)) return false;
+    }
+    if (state.query) {
+      const haystack = [entry.text, entry.summary, entry.cmd, entry.name, entry.cwd]
+        .join(" ").toLowerCase();
+      if (!haystack.includes(state.query)) return false;
+    }
+    return true;
+  }
+
+  function entryHtml(entry) {
+    if (entry.type === "message" && entry.role === "developer") {
+      return `<details class="hist-item dev" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
+        <summary><span class="hist-icon">▤</span> developer instructions
+          <span class="hist-chip muted">${entry.chars || (entry.text || "").length} znaków</span></summary>
+        <pre class="mono">${esc(clipText(entry.text, TEXT_PREVIEW_CHARS))}</pre>
+      </details>`;
+    }
+    if (entry.type === "message" && entry.role === "user") {
+      const text = clipText(entry.text, PROMPT_CHARS);
+      if (entry.is_prompt) {
+        return `<div class="hist-turn" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
+          <div class="hist-turn-head">
+            <span class="hist-turn-n">POLECENIE</span>
+            <span class="mono muted">request #${entry.step}</span>
+          </div>
+          <div class="hist-turn-text">${esc(text)}</div>
+        </div>`;
+      }
+      return `<div class="hist-item user" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
+        <div class="hist-item-head"><span class="hist-icon">👤</span><span class="hist-cmd">${esc(text)}</span></div>
+      </div>`;
+    }
+    if (entry.type === "message") {
+      return `<div class="hist-item assistant" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
+        <div class="hist-item-head"><span class="hist-icon">💬</span>
+          <span class="hist-text">${esc(clipText(entry.text, TEXT_PREVIEW_CHARS))}</span></div>
+      </div>`;
+    }
+    if (entry.type === "reasoning") {
+      return `<div class="hist-item reasoning" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
+        <div class="hist-item-head"><span class="hist-icon">🧠</span>
+          <span class="hist-text">${esc(clipText(entry.text, TEXT_PREVIEW_CHARS))}</span>
+          ${entry.encrypted ? chip("szyfrowane", "muted") : ""}</div>
+      </div>`;
+    }
+    if (entry.type === "function_call") return toolHtml(entry);
+    if (entry.type === "function_call_output" || entry.type === "output") return outputHtml(entry);
+    return `<div class="hist-item other"><span class="mono muted">${esc(entry.type)}</span></div>`;
+  }
+
+  function toolHtml(entry) {
+    const out = entry.output || {};
+    const exit = out.exit_code;
+    const failed = exit != null && exit !== 0;
+    const chips = [];
+    if (exit != null) chips.push(chip(`⏎ ${exit}`, failed ? "bad" : "ok"));
+    if (out.running) chips.push(chip("biegnie", "warn"));
+    if (out.wall_s != null) chips.push(chip(`${out.wall_s}s`));
+    if (out.tokens != null) chips.push(chip(`${out.tokens} tok`));
+    chips.push(chip(`#${entry.step}`, "muted"));
+    const text = out.text || "";
+    const body = text
+      ? `<div class="hist-out"><pre class="mono">${esc(clipText(text, OUT_PREVIEW_CHARS))}</pre>
+           ${text.length > OUT_PREVIEW_CHARS ? '<span class="hist-more muted">pełny wynik w szuflzie</span>' : ""}</div>`
+      : "";
+    const icon = CATEGORY_ICON[entry.category] || "⚙";
+    return `<div class="hist-item tool cat-${esc(entry.category || "other")}${failed ? " bad" : ""}"
+        data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
+      <div class="hist-item-head">
+        <span class="hist-icon">${icon}</span>
+        <span class="hist-name mono">${esc(entry.name || entry.label || "tool")}</span>
+        <span class="hist-cmd mono">${esc(entry.summary || entry.cmd || "")}</span>
+        ${entry.cwd ? chip(shortCwd(entry.cwd), "muted") : ""}
+        <span class="hist-chips">${chips.join("")}</span>
+      </div>
+      ${body}
+    </div>`;
+  }
+
+  function outputHtml(entry) {
+    const exit = entry.exit_code;
+    const failed = exit != null && exit !== 0;
+    const chips = [];
+    if (exit != null) chips.push(chip(`⏎ ${exit}`, failed ? "bad" : "ok"));
+    if (entry.tokens != null) chips.push(chip(`${entry.tokens} tok`));
+    if (entry.lines != null) chips.push(chip(`${entry.lines} linii`, "muted"));
+    chips.push(chip(`#${entry.step}`, "muted"));
+    return `<div class="hist-item tool cat-other${failed ? " bad" : ""}"
+        data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
+      <div class="hist-item-head">
+        <span class="hist-icon">⤷</span>
+        <span class="hist-name mono">wynik</span>
+        <span class="hist-chips">${chips.join("")}</span>
+      </div>
+      <div class="hist-out"><pre class="mono">${esc(clipText(entry.text || "", OUT_PREVIEW_CHARS))}</pre></div>
+    </div>`;
+  }
+
+  function stepHtml(step) {
+    const mode = step.mode || "";
+    // Same fallback as the ribbon: the gold export labels requests the router
+    // never routed, so the badge shows the evaluation label instead.
+    const gold = mode ? "" : (step.gold_label || "");
+    const calls = Object.values(step.tool_calls || {}).reduce((sum, n) => sum + n, 0);
+    const failed = Object.entries(step.exits || {})
+      .filter(([code]) => code !== "0" && code !== "none")
+      .reduce((sum, [, n]) => sum + n, 0);
+    const chips = [
+      chip(step.layer || step.reason || "-", "muted"),
+    ];
+    if (step.similarity != null) chips.push(chip(`sim ${step.similarity}`));
+    chips.push(chip(`${step.n_items} item`));
+    chips.push(chip(`+${step.delta}`, step.delta ? "warn" : "muted"));
+    if (calls) chips.push(chip(`${calls} wywołań`));
+    if (failed) chips.push(chip(`${failed} ✗`, "bad"));
+    if (step.has_text) chips.push(chip("json schema", "muted"));
+    const badge = mode || gold
+      ? `<span class="badge ${modeClass(mode || gold)}${gold ? " is-gold" : ""}"`
+        + `${gold ? ' title="etykieta gold — router tego requestu nie route\'ował"' : ""}>${esc(mode || gold)}</span>`
+      : '<span class="badge mode-unknown">brak decyzji</span>';
+    return `<div class="hist-step" data-kind="step" data-step="${step.seq}">
+      <span class="hist-step-n mono">#${step.seq}</span>
+      <span class="hist-step-ts mono">${esc(step.short_ts)}</span>
+      ${badge}
+      ${chips.join("")}
+      <span class="hist-step-src mono muted">${esc(step.source_name)}:${step.line}</span>
+      <span class="hist-step-run muted">run ${step.run} · turn ${step.turn}</span>
+    </div>`;
+  }
+
+  function batchLabel(step) {
+    if (step.seq === 1) return '<div class="hist-batch">kontekst startowy</div>';
+    return `<div class="hist-batch">↳ reakcja po request #${step.seq - 1}</div>`;
+  }
+
+  function renderTimeline() {
+    if (!els.timeline) return;
+    const detail = state.detail;
+    state.textIndex = new Map();
+    if (!detail || !(detail.steps || []).length) {
+      els.timeline.innerHTML = '<div class="hist-empty muted">wybierz sesję z listy po lewej</div>';
+      return;
+    }
+    state.seenPrompts = new Set();
+    const byStep = new Map();
+    (detail.entries || []).forEach((entry, index) => {
+      entry.key = entry.id || `anon:${entry.step}:${index}`;
+      state.textIndex.set(entry.key, entry);
+      if (!byStep.has(entry.step)) byStep.set(entry.step, []);
+      byStep.get(entry.step).push(entry);
+    });
+    const scrollTop = els.timeline.scrollTop;
+    const atBottom = els.timeline.scrollTop + els.timeline.clientHeight >= els.timeline.scrollHeight - 24;
+    const out = [];
+    for (const step of detail.steps) {
+      const batch = (byStep.get(step.seq) || []).filter(keepEntry);
+      if (batch.length) {
+        out.push(batchLabel(step));
+        out.push(batch.map(entryHtml).join(""));
+      }
+      out.push(stepHtml(step));
+    }
+    els.timeline.innerHTML = out.join("");
+    // A growing session must not yank the reader back to the top.
+    els.timeline.scrollTop = atBottom ? els.timeline.scrollHeight : scrollTop;
+  }
+
+  // ------------------------------------------------------------------ charts
+  function renderCharts() {
+    if (!els.charts) return;
+    const detail = state.detail;
+    const charts = (detail || {}).charts;
+    if (!charts) {
+      els.charts.innerHTML = '<div class="hist-empty muted">brak wybranej sesji</div>';
+      if (els.chartsNote) els.chartsNote.textContent = "";
+      return;
+    }
+    const context = charts.context || [];
+    const max = Math.max(...context.map((point) => point.items || 0), 1);
+    const bars = context.map((point) => {
+      const height = Math.max(3, Math.round(100 * (point.items || 0) / max));
+      const title = `#${point.seq} ${point.short_ts} · ${point.items} itemów · +${point.delta}`
+        + ` · ${point.mode || "brak decyzji"} · turn ${point.turn}`;
+      return `<i class="ctx-bar ${modeClass(point.mode)}${point.compaction ? " compaction" : ""}"
+        style="height:${height}%" data-step="${point.seq}" title="${esc(title)}"></i>`;
+    }).join("");
+    els.charts.innerHTML = `
+      <div class="hist-chart hist-chart-wide">
+        <div class="section-label">KONTEKST NA REQUEST (itemy)${
+          charts.context_stride > 1 ? ` · co ${charts.context_stride}. request` : ""}</div>
+        <div class="hist-ctx">${bars}</div>
+        <div class="hist-ctx-legend muted">wysokość = liczba itemów w requestcie · klik = skok do requesta · jasny słupek = compaction</div>
+      </div>
+      <div class="hist-chart">
+        <div class="section-label">TRYB YROUTERA</div>
+        ${barList(charts.modes, "mode", "mode")}
+      </div>
+      <div class="hist-chart">
+        <div class="section-label">NARZĘDZIA</div>
+        ${barList(charts.tools, "name")}
+      </div>
+      <div class="hist-chart">
+        <div class="section-label">TYP KOMEND</div>
+        ${barList(charts.categories, "category")}
+      </div>
+      <div class="hist-chart">
+        <div class="section-label">KODY WYJŚCIA KOMEND</div>
+        ${barList(charts.exits, "code")}
+      </div>`;
+    if (els.chartsNote) {
+      const row = detail.session || {};
+      els.chartsNote.textContent = `${context.length} próbek · ${row.requests || 0} requestów · peak ${row.peak_items || 0} itemów`;
+    }
+  }
+
+  // ------------------------------------------------------------------ drawer
+  function openDrawer(title, body, kind, ref) {
+    if (!els.drawer) return;
+    state.drawer = { kind, ref };
+    els.drawer.hidden = false;
+    els.drawerTitle.textContent = title;
+    els.drawerBody.innerHTML = body;
+  }
+
+  function closeDrawer() {
+    state.drawer = null;
+    if (els.drawer) els.drawer.hidden = true;
+  }
+
+  function stepPairs(step) {
+    return [
+      ["timestamp", esc(step.ts)],
+      ["tryb", step.mode ? `<span class="badge ${modeClass(step.mode)}">${esc(step.mode)}</span>` : "—"],
+      ["warstwa", esc(step.layer || "-")],
+      ["similarity", step.similarity != null ? step.similarity : "—"],
+      ["klasa", esc(step.class || "-")],
+      ["powód", esc(step.reason || "-")],
+      ["dowód", esc(step.evidence || "-")],
+      ["memory", esc(step.memory || "-")],
+      ["semantic", esc(step.semantic || "-")],
+      ["gold label", esc(step.gold_label || "-")],
+      ["zapisano w logu", esc(step.recorded_mode || "-") + (step.recorded_source ? ` (${esc(step.recorded_source)})` : "")],
+      ["model requestu", esc(step.model)],
+      ["itemy / delta", `${step.n_items} / +${step.delta}`],
+      ["narzędzia w requestcie", esc((step.tools || []).join(", "))],
+      ["instrukcje", `${step.instructions_chars} znaków · ${esc(step.instructions_hash || "-")}`],
+      ["źródło", `<span class="mono">${esc(step.source_name)}:${step.line}</span>`],
+      ["run / turn / request", `${step.run} / ${step.turn} / #${step.seq}`],
+      ["thread", `<span class="mono">${esc(step.thread)}</span>`],
+    ];
+  }
+
+  function openStep(seq) {
+    const detail = state.detail || {};
+    const step = (detail.steps || []).find((candidate) => candidate.seq === seq);
+    if (!step) return;
+    const cached = state.payloads[seq];
+    openDrawer(
+      `REQUEST #${seq} · ${step.short_ts}`,
+      kvRows(stepPairs(step))
+        + (step.prompt ? `<div class="hist-block"><div class="section-label">polecenie</div><div class="hist-block-text">${esc(clipText(step.prompt, 1200))}</div></div>` : "")
+        + `<button type="button" class="hist-btn" data-act="payload" data-step="${seq}">`
+        + `${cached ? "ukryj surowy payload" : "pobierz surowy payload"}</button>`
+        + `<div class="hist-payload" data-payload="${seq}">${cached ? payloadHtml(cached) : ""}</div>`,
+      "step",
+      seq,
+    );
+    if (cached) togglePayload(seq);
+  }
+
+  function payloadHtml(body) {
+    const payload = body.payload || {};
+    const instructions = body.instructions || payload.instructions || "";
+    const shown = Object.assign({}, payload);
+    shown.instructions = instructions.length > 400
+      ? `${instructions.slice(0, 400)} … (${instructions.length} znaków)`
+      : instructions;
+    return kvRows([
+      ["pochodzenie", esc(body.origin || "-")],
+      ["model", esc(payload.model || "-")],
+      ["itemy input", String((payload.input || []).length)],
+      ["narzędzia", esc((body.tools || []).join(", "))],
+    ])
+      + `<details class="hist-block"><summary>instrukcje (${instructions.length} znaków)</summary>`
+      + `<pre class="mono">${esc(instructions)}</pre></details>`
+      + `<details class="hist-block"><summary>payload JSON</summary>`
+      + `<pre class="mono hist-json">${esc(JSON.stringify(shown, null, 1))}</pre></details>`;
+  }
+
+  function togglePayload(seq) {
+    const holder = els.drawerBody.querySelector(`.hist-payload[data-payload="${seq}"]`);
+    if (!holder) return;
+    const cached = state.payloads[seq];
+    if (cached) {
+      holder.innerHTML = "";
+      delete state.payloads[seq];
+      return;
+    }
+    holder.innerHTML = '<div class="muted">czytanie payloadu…</div>';
+    fetch(`/api/conversation/${encodeURIComponent(state.sessionId)}/request/${seq}/payload`, { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((body) => {
+        if (!body || !body.payload) {
+          holder.innerHTML = '<div class="muted">payload niedostępny (plik źródłowy usunięty?)</div>';
+          return;
+        }
+        state.payloads[seq] = body;
+        holder.innerHTML = payloadHtml(body);
+      })
+      .catch(() => { holder.innerHTML = '<div class="muted">błąd odczytu</div>'; });
+  }
+
+  function openItem(key) {
+    const entry = state.textIndex.get(key);
+    if (!entry) return;
+    const out = entry.output || {};
+    const title = entry.type === "function_call"
+      ? `${entry.name || "tool"} · request #${entry.step}`
+      : `${entry.type} · request #${entry.step}`;
+    const pairs = [
+      ["typ", esc(entry.type)],
+      ["rola", esc(entry.role || "-")],
+      ["narzędzie", esc(entry.name || "-")],
+      ["kategoria", esc(entry.category || "-")],
+      ["katalog", entry.cwd ? `<span class="mono">${esc(entry.cwd)}</span>` : "—"],
+      ["exit code", out.exit_code != null ? out.exit_code : "—"],
+      ["czas", out.wall_s != null ? `${out.wall_s}s` : "—"],
+      ["tokeny", out.tokens != null ? out.tokens : "—"],
+      ["wynik", out.lines != null ? `${out.lines} linii / ${out.chars || 0} znaków` : "—"],
+      ["call_id", `<span class="mono">${esc(entry.call_id || "-")}</span>`],
+      ["item id", `<span class="mono">${esc(entry.id || "-")}</span>`],
+    ];
+    const args = entry.args && Object.keys(entry.args).length
+      ? `<div class="hist-block"><div class="section-label">argumenty</div>`
+        + `<pre class="mono">${esc(JSON.stringify(entry.args, null, 1))}</pre></div>`
+      : "";
+    const text = out.text || entry.text || "";
+    openDrawer(
+      title,
+      kvRows(pairs) + args
+        + (text
+          ? `<div class="hist-block"><div class="section-label">pełen tekst / wynik</div>`
+            + `<pre class="mono">${esc(text)}</pre></div>`
+          : ""),
+      "item",
+      key,
+    );
+  }
+
+  // ------------------------------------------------------------------- data
+  function detailKey(detail) {
+    const row = (detail || {}).session || {};
+    return `${row.requests}:${row.kb_total}:${((detail || {}).entries || []).length}:${row.end_ts}`;
+  }
+
+  function renderDetail() {
+    renderSessionHead();
+    renderRibbon();
+    renderTimeline();
+    renderCharts();
+  }
+
+  function refreshIndex(force) {
+    const now = Date.now();
+    if (!force && now - state.lastIndexFetch < INDEX_FETCH_MS) return;
+    state.lastIndexFetch = now;
+    fetch("/api/conversations", { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((body) => {
+        if (!body) return;
+        state.index = body;
+        renderRail();
+        renderNote();
+        renderHeaderChip();
+      })
+      .catch(() => { /* keep the previous list */ });
+  }
+
+  function refreshDetail(force) {
+    if (!state.sessionId) return;
+    const now = Date.now();
+    if (!force && now - state.lastDetailFetch < DETAIL_FETCH_MS) return;
+    state.lastDetailFetch = now;
+    const wanted = state.sessionId;
+    fetch(`/api/conversation/${encodeURIComponent(wanted)}`, { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((body) => {
+        if (!body || state.sessionId !== wanted) return;
+        const key = detailKey(body);
+        state.detail = body;
+        if (key !== state.detailKey) {
+          state.detailKey = key;
+          renderDetail();
+        } else {
+          // Same data: refresh only the cheap parts so the reader keeps their
+          // place in a session that is still growing.
+          renderSessionHead();
+        }
+      })
+      .catch(() => { /* keep the previous detail */ });
+  }
+
+  function select(sessionId) {
+    state.sessionId = sessionId;
+    state.detail = null;
+    state.detailKey = "";
+    state.payloads = {};
+    closeDrawer();
+    renderRail();
+    renderDetail();
+    refreshDetail(true);
+  }
+
+  function jumpToStep(seq) {
+    if (!els.timeline) return;
+    const target = els.timeline.querySelector(`.hist-step[data-step="${seq}"]`);
+    if (target) {
+      target.scrollIntoView({ block: "center", behavior: "smooth" });
+      target.classList.add("flash");
+      window.setTimeout(() => target.classList.remove("flash"), 1400);
+    }
+    openStep(seq);
+  }
+
+  // ------------------------------------------------------------------ events
+  if (els.rail) {
+    els.rail.addEventListener("click", (event) => {
+      const card = event.target.closest(".hist-card");
+      if (card && card.dataset.session) select(card.dataset.session);
+    });
+  }
+
+  function onTimelineClick(event) {
+    const node = event.target.closest("[data-kind]");
+    if (!node) return;
+    if (node.dataset.kind === "step") openStep(parseInt(node.dataset.step, 10));
+    else if (node.dataset.kind === "item") openItem(node.dataset.key);
+  }
+
+  if (els.timeline) els.timeline.addEventListener("click", onTimelineClick);
+
+  if (els.ribbon) {
+    els.ribbon.addEventListener("click", (event) => {
+      const rib = event.target.closest(".hist-rib");
+      if (rib) jumpToStep(parseInt(rib.dataset.step, 10));
+    });
+  }
+
+  if (els.charts) {
+    els.charts.addEventListener("click", (event) => {
+      const bar = event.target.closest(".ctx-bar");
+      if (bar) jumpToStep(parseInt(bar.dataset.step, 10));
+    });
+  }
+
+  if (els.drawerClose) els.drawerClose.addEventListener("click", closeDrawer);
+  if (els.drawerBody) {
+    els.drawerBody.addEventListener("click", (event) => {
+      const button = event.target.closest('[data-act="payload"]');
+      if (button) togglePayload(parseInt(button.dataset.step, 10));
+    });
+  }
+
+  let searchTimer = 0;
+  if (els.search) {
+    els.search.addEventListener("input", () => {
+      window.clearTimeout(searchTimer);
+      searchTimer = window.setTimeout(() => {
+        state.query = els.search.value.trim().toLowerCase();
+        renderRail();
+        renderTimeline();
+      }, 160);
+    });
+  }
+  if (els.sort) {
+    els.sort.addEventListener("change", () => { state.sort = els.sort.value; renderRail(); });
+  }
+  const flagBindings = [
+    [els.noAux, "noAux"], [els.turnsOnly, "turnsOnly"],
+    [els.noReasoning, "noReasoning"], [els.failedOnly, "failedOnly"],
+  ];
+  for (const [element, flag] of flagBindings) {
+    if (!element) continue;
+    element.addEventListener("change", () => {
+      state.flags[flag] = element.checked;
+      renderRail();
+      renderTimeline();
+    });
+  }
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && state.drawer) closeDrawer();
+  });
+
+  window.setInterval(() => {
+    if (!state.visible || document.hidden) return;
+    refreshIndex(false);
+    refreshDetail(false);
+  }, INDEX_FETCH_MS);
+
+  // -------------------------------------------------------------- public API
+  function show() {
+    state.visible = true;
+    refreshIndex(true);
+    if (state.sessionId) refreshDetail(true);
+  }
+
+  function hide() {
+    state.visible = false;
+  }
+
+  window.LRV_HISTORY = { show, hide, select, jumpToStep, openStep };
+
+  // The tab bar may already be on this view (a stored hash) before this module
+  // loaded, so take the first paint on our own.
+  if (LRV.isActive && LRV.isActive("agent_history")) show();
+})();

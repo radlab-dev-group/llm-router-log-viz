@@ -3,8 +3,8 @@
 A small, local dashboard that visualises **Codex routing decisions live** from
 `llm-router` logs.
 
-It tails a router log file and shows four views, switchable from the tab bar
-(`live_monitor` first — `1`–`4` on the keyboard or click; the choice is
+It tails a router log file and shows five views, switchable from the tab bar
+(`live_monitor` first — `1`–`5` on the keyboard or click; the choice is
 remembered):
 
 - **live_monitor** — backend host availability from the provider monitor:
@@ -29,8 +29,13 @@ remembered):
 - **diagnostics** — everything else the log says about trouble: model
   fallbacks, provider retries, LLM services monitor, load-balancer worker
   slots, auth failures, keep-alive probe errors and server startup.
+- **agent_history** — the agent's own work, cut out of the *request bodies* the
+  router logs: a rail of agent sessions, and for one session the reconstructed
+  history (prompts, reasoning, tool calls with their measured exit codes), the
+  routing ribbon above it and the context/activity charts below. See
+  [Agent histories](#agent-histories-agent_history).
 
-Per-tab details: [Tabs](#tabs).
+Per-tab details: [Tabs](#tabs) and [Agent histories](#agent-histories-agent_history).
 
 ## Host availability view (live_monitor)
 
@@ -69,7 +74,7 @@ model's internal state.
 
 ## Tabs
 
-The tab bar switches between four views (`1`–`4` on the keyboard or click; the
+The tab bar switches between five views (`1`–`5` on the keyboard or click; the
 choice is kept in the URL hash and `localStorage`, `#/live_monitor` is the
 default):
 
@@ -167,6 +172,8 @@ The dashboard only **reads** the log file; it never writes to it.
 | `--poll-interval SEC` | `0.5` | How often the log file is polled |
 | `--no-follow` | off | Read existing content, then stop |
 | `--read-from-end` | off | Ignore existing content, follow new lines only |
+| `--conversations PATH` | – | Agent-history corpus: a router log or a directory of rotated logs whose request bodies are scanned into agent sessions |
+| `--payloads-dir PATH` | – | Directory of exported `codex_payload_NNN.json` documents; wins over `--conversations` |
 
 ## Step-by-step replay
 
@@ -212,8 +219,129 @@ non-empty and every `from -> to` edge is present. Flags: `-o PATH`, `--gap S`
 (seconds between decisions), `--sessions N` (split the walk into N sessions).
 `tests/test_full_graph_log.py` pins the coverage (all nodes > 0, all 64 edges).
 
-## Supported log format
+## Agent histories (agent_history)
 
+The fifth data source is the **request body** itself. Every request the router
+logs under `llm_router_api.endpoints.endpoint_i:` carries the whole conversation
+the Codex CLI was about to send — instructions, the user prompt, reasoning
+blocks, assistant messages, tool calls and their outputs. So the agent's work
+can be replayed from the log alone: no session files, no rollouts, no agent
+side-channel.
+
+### What is cut out of the log
+
+A logged request is a **multi-line block**: the header line ends with `{` and the
+body is closed by a `}` alone in column 0. `PayloadBlockReader` reassembles those
+blocks while the file is tailed; `iter_log_records` walks a whole file and yields
+`payload` and `decision` records in stream order, each payload carrying its
+**byte offset**, so the drawer can seek the body back out of the file later
+instead of keeping every body in memory.
+
+- A block whose middle is interrupted by another logger (a `urllib3` line, a
+  health probe) is **dropped and counted**, never guessed at — the same rule
+  `llm-router-plugins`' payload extractor applies. The counters are reported
+  per file (`dropped`, `truncated`), so a lossy log is visible instead of
+  silently short.
+- Those same lines are also what keeps the routing parser honest: a body quotes
+  whatever the agent had read, so a `Codex routing:` line *inside* one is not a
+  decision. See [A request body is not a log line](#a-request-body-is-not-a-log-line).
+- Item ids are stable across requests, so a session's history is the *union* of
+  the item lists it sent. One measured 278-request session repeats the same 1241
+  items ~97 times over; the index stores each item once — 1.2 MB instead of the
+  128 MB its requests would add up to — and counts the repeats as `duplicates`.
+- `function_call_output` is folded into its `function_call` and parsed for
+  `Process exited with code`, `Wall time`, `Original token count` and `Chunk ID`
+  — that is where exit codes, per-command durations and token costs come from.
+- Commands are categorised (`patch`, `test`, `git`, `explore`, `read`, `run`,
+  `other`, first match wins, so `cat <<'PATCH' | apply_patch` is an edit and not
+  a shell run), and the harness blocks a user message can carry without a human
+  having written them (`<environment_context>`, `<skills_instructions>`, the
+  compaction instruction, the handoff summary) are excluded from being a prompt.
+- Text is capped per item (6 KB) so a 17 KB instructions blob or a 500 KB pytest
+  dump cannot dominate a session; the drawer always shows the whole item.
+
+### Session, request, run, turn
+
+| Level | Definition |
+| --- | --- |
+| **session** | one `client_metadata.thread_id` (falls back to `session_id`, then `prompt_cache_key`, then `unknown`). Titled by the first prompt a human wrote, with the `cwd` read from its `<environment_context>` block |
+| **request** | one logged request body; `seq` is its position inside the session |
+| **run** | a stretch of requests whose item list *extends* the previous one. Input restarts after a compaction, so `runs == compactions + 1` |
+| **turn** | a change of `root_turn_id`: one human instruction plus everything the agent did about it |
+
+A request's assistant reply is not inside the body it was sent with — it appears
+as new items in the *next* request. The timeline therefore renders the items a
+request added **above** that request's divider, labelled `↳ reakcja po request
+#k-1` (`kontekst startowy` for the first one), which is how the log's ordering
+reads like the agent actually worked.
+
+### Corpus sources
+
+| Flag | Reads |
+| --- | --- |
+| *(none)* | only what the live tail sees in `--log` |
+| `--conversations PATH` | a router log file, or a directory of rotated logs (`x.log.5` … `x.log`, walked oldest rotation first) |
+| `--payloads-dir PATH` | exported `codex_payload_NNN.json` documents — `llm-router-plugins` `payload_parser` output, which also carries the routing `decision` and `gold_label` per request. Wins over `--conversations` |
+
+The scan runs on its own thread (`conversation-scan`), because a corpus is
+hundreds of MB; `/api/conversations` reports its progress (`scanning`) so the tab
+paints before the first body is indexed. Rotations are read oldest-first, so the
+run chain and the timeline follow the log clock.
+
+```bash
+llm-router-log-viz \
+  --log  .../agents-conversation/codex/conv-01/update-readme-in-default.log \
+  --conversations .../agents-conversation/codex/conv-01 \
+  --port 8787
+```
+
+Measured on the recorded `conv-01` corpus (5 files, 50 MB): 472 requests → 22
+sessions in ~5 s. The whole `codex/` corpus (841 requests, 219 MB) takes ~40 s.
+
+### The tab
+
+- **AGENT HISTORIES / SESSION RAIL** — one card per session: title, request
+  count, `short_id`, `cwd`, time span, routing modes, command count, failures,
+  runs. Sorted newest-first / by requests / by commands; free-text search over
+  commands, item texts and session titles.
+- **ROUTING RIBBON** — one badge per request of the selected session, coloured by
+  the mode the router picked, with the full decision in its tooltip
+  (`mode · similarity · reason · evidence · memory · gold`). Click a badge to
+  jump to that request in the timeline.
+- **TIMELINE** — turn headers (`POLECENIE`), request dividers (`#seq`, timestamp,
+  mode badge, item count and `+delta`, tool calls, failures, source
+  `file:line`, `run`/`turn`), reasoning, assistant messages, and every tool call
+  with its output and exit code. `Esc` closes the drawer.
+- **CONTEXT / ACTIVITY** — context growth per request (a drop is a compaction or
+  a new run), plus bar charts of routing mode, tool mix, command categories and
+  command exit codes.
+- **DRAWER** — deep-dive on one request (its raw payload, fetched from the byte
+  offset) or one item (arguments, full text, output).
+- **Filters** — search, `bez aux` (hide title-generation/compaction-only
+  sessions), `tylko tury` (commands only, no reasoning or prose), `bez reasoning`
+  and `tylko błędy`.
+
+The tab polls `/api/conversations` every 2.5 s and the selected session's detail
+every 3 s; the SSE snapshot deliberately does not carry histories (the same split
+`/api/hosts` and `/api/knowledge` use). Without `--conversations`/`--payloads-dir`
+the rail stays empty and only live-tailed requests appear.
+
+### Known limits
+
+- The routing decision is attached to the request that **preceded** it in stream
+  order (looked back up to 64 steps, same source, no later line). A log that
+  interleaves two concurrent Codex threads can therefore mis-attach a decision.
+- Older logs written before `client_metadata` existed collapse into one `unknown`
+  session, because there is no thread id to group by.
+- Only requests the router *logged* exist. A request whose body another logger
+  interrupted is dropped (and counted), so a session can show a gap.
+- **`mode` vs `gold_label`.** `TRYB YROUTERA` and the session card's mode badges
+  count only what the router *decided*. An exported document can carry a `gold`
+  label for a request the router never routed; those fall back to the label in
+  the ribbon, the request divider and the session card — drawn with a **dashed**
+  outline so the two never read the same.
+
+## Supported log format
 
 The parser follows the format emitted by `llm-router-plugins`
 (`agentic_routing/codex/plugin.py`) and `llm-router`:
@@ -255,6 +383,24 @@ lines and merges them into a single request record
 - `Provider request failed: HTTP 400 — ... provider: {"error": {...}}` – the provider error
   (status, `type`, and `n_prompt_tokens`/`n_ctx` for context-overflow failures)
 
+### A request body is not a log line
+
+One request is logged over **many lines**: the router pretty-prints the prepared
+body from the `{` on the `endpoint_i:` line down to a `}` alone in column 0, and
+a body quotes whatever the agent had read — a README documenting this very
+format, a tool output that pasted a log, a source file with `mode= %s` in it.
+
+So `PayloadBlockReader` runs on every line *before* anything else does, and the
+lines it is buffering never reach the request correlation, the routing parser,
+the host registry or the diagnostics. A line that looks like a log line inside a
+buffer means another logger interleaved: the reader drops the block (counted as
+`dropped`) and that line is a log line again.
+
+This is not theoretical. On one recorded log of 227 830 lines: 334 lines contain
+`Codex routing:`, **48 of them sit inside bodies** — and they were modes like
+`%s`, `\\\\S+` and a whole paragraph of the agent's reasoning. Filtering them
+out leaves 286 decisions and an empty `unknown` bucket.
+
 Concurrent requests are supported: when two requests overlap, the upstream reply is
 matched to the record whose backend host it came from. The legacy
 `POST /v1/... model=...`, `Selected provider=...` and `Response <status> duration_ms=...`
@@ -282,16 +428,19 @@ previous one.
 | `GET /api/events?after=<seq>&limit=<n>` | Retained routing decisions, oldest first (enriched with `host`/`status`/`duration_ms`, `seq`, `session`), for replay; `after` pages forward, `limit` caps page size |
 | `GET /api/knowledge` | Full agentic-knowledge view: recent feeds, worker entries, maintenance and failures |
 | `GET /api/diagnostics` | Full diagnostics view: the whole incident feed and per-host service detail |
+| `GET /api/conversations` | Agent-history session rail: one compact row per session, per-file block counters and the corpus-scan progress |
+| `GET /api/conversation/{session_id}` | One agent session: its steps, runs, the reconstructed item history and the charts |
+| `GET /api/conversation/{session_id}/request/{seq}/payload` | The raw request body behind one step, read back by byte offset (falling back to the body cache, then a rescan) |
 | `GET /api/stream` | Server-Sent Events: one `full` event, then `delta` events carrying only new lines and recomputed aggregates |
 
 The frontend uses `EventSource` and appends only new lines; if `EventSource` is
 unavailable it falls back to polling `/api/state`.
 
-`/`, `/style.css` and `/app.js` are answered with `Cache-Control: no-cache`
-(revalidated by `ETag`, so an unchanged file is a `304`). Without that
-directive browsers apply heuristic freshness and can pair a fresh `index.html`
-with a cached `app.js`/`style.css` — the tab bar then renders without its
-styles and without its click handlers.
+`/` and every static asset (`/style.css`, `/app.js`, `/agent_history.js`) are
+answered with `Cache-Control: no-cache` (revalidated by `ETag`, so an unchanged
+file is a `304`). Without that directive browsers apply heuristic freshness and
+can pair a fresh `index.html` with a cached `app.js`/`style.css` — the tab bar
+then renders without its styles and without its click handlers.
 
 ## Project layout
 
@@ -310,6 +459,8 @@ llm-router-log-viz/
     hosts.py                # provider-monitor -> host availability (live_monitor)
     knowledge.py            # agentic-knowledge lines -> plugin/search/worker views
     diagnostics.py          # fallbacks/retries/services/LB/auth -> diagnostics view
+    payload_items.py        # project raw payload items -> prompts, commands, outputs
+    conversations.py        # request-body blocks -> agent sessions, runs, item history
     state.py                # sessions, counters, per-session transitions
     watcher.py              # tail / follow the log file
     server.py               # FastAPI app, HTTP API, SSE, static frontend
@@ -317,6 +468,7 @@ llm-router-log-viz/
     index.html
     style.css
     app.js
+    agent_history.js        # the agent_history tab
   tests/
     test_parser.py
     test_state.py
@@ -325,6 +477,8 @@ llm-router-log-viz/
     test_hosts.py           # host availability parsing/aggregation
     test_knowledge.py       # agentic-knowledge parsing/aggregation
     test_diagnostics.py     # diagnostics parsing/aggregation
+    test_payload_items.py   # payload item projection: commands, outputs, prompts
+    test_conversations.py   # block recovery, session/run chaining, history views
     test_sessions.py
     test_server_api.py
     test_full_graph_log.py  # pins the full transition-graph fixture coverage

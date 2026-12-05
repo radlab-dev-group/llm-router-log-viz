@@ -62,12 +62,14 @@
     agentic_codex: document.getElementById("view-agentic_codex"),
     agentic_knowledge: document.getElementById("view-agentic_knowledge"),
     diagnostics: document.getElementById("view-diagnostics"),
+    agent_history: document.getElementById("view-agent_history"),
   };
   const VIEW_DISPLAY = {
     live_monitor: "grid",
     agentic_codex: "block",
     agentic_knowledge: "grid",
     diagnostics: "grid",
+    agent_history: "grid",
   };
   const modelGridEl = document.getElementById("model-grid");
   const hostGridEl = document.getElementById("host-grid");
@@ -857,12 +859,13 @@
 
 
   // ================================================================== tabs
-  const TABS = ["live_monitor", "agentic_codex", "agentic_knowledge", "diagnostics"];
+  const TABS = ["live_monitor", "agentic_codex", "agentic_knowledge", "diagnostics", "agent_history"];
   const TAB_SUBS = {
     live_monitor: "live monitor",
     agentic_codex: "codex routing live view",
     agentic_knowledge: "agentic knowledge / worker",
     diagnostics: "router diagnostics",
+    agent_history: "agent histories from request payloads",
   };
   // Header chips belong to one tab each; the class is the only coupling, so a
   // new tab needs one element in index.html and one entry here.
@@ -870,6 +873,7 @@
     "codex-only": "agentic_codex",
     "knowledge-only": "agentic_knowledge",
     "diagnostics-only": "diagnostics",
+    "history-only": "agent_history",
   };
 
   let activeTab = "live_monitor";
@@ -930,6 +934,12 @@
       renderDiagnosticsView();
       diagnosticsViewDirty = false;
       refreshDiagnosticsDetail(true);
+    }
+    // The history tab is its own module (agent_history.js) with its own
+    // endpoints and poller; the tab bar only tells it when it is on screen.
+    if (window.LRV_HISTORY) {
+      if (tab === "agent_history") window.LRV_HISTORY.show();
+      else window.LRV_HISTORY.hide();
     }
     if (previousTab === "agentic_codex" && tab !== "agentic_codex" && replay.active) {
       // Replay drives the routing view only; leaving it returns to live.
@@ -1595,6 +1605,20 @@
     // the poll loop for the rest of the session.
     setTimeout(legacyPoll, 1000);
   }
+
+  // Helpers the history module (and any later tab) reuses instead of
+  // forking them: it loads after this file, so it reads them from here.
+  window.LRV = {
+    KNOWN_MODES,
+    esc,
+    modeClass,
+    fmtMs,
+    fmtDuration,
+    fmtInterval,
+    shortTs,
+    isActive: (name) => activeTab === name,
+    setTab,
+  };
 
   setTab(readStoredTab(), { pushHash: false });
   connect();

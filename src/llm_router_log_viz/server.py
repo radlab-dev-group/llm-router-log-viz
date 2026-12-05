@@ -9,7 +9,7 @@ from typing import Dict, Optional
 
 import anyio
 import uvicorn
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.responses import Response
@@ -72,8 +72,16 @@ class AppContext:
         poll_interval: float = 0.5,
         max_events: int = MAX_EVENTS,
         stale_after_s: float = STALE_AFTER_S,
+        conversations: Optional[str] = None,
+        payloads_dir: Optional[str] = None,
     ) -> None:
         self.log_path = str(Path(log_path).resolve())
+        # The agent-history corpus: a log file (or a directory of rotated logs)
+        # to scan for request bodies, and/or a directory of exported
+        # codex_payload_NNN.json documents. Both are optional; the tail alone
+        # still fills the index with whatever this log carries.
+        self.conversations_path = str(Path(conversations).resolve()) if conversations else None
+        self.payloads_dir_path = str(Path(payloads_dir).resolve()) if payloads_dir else None
         self.follow = follow
         self.read_from_start = read_from_start
         self.session_gap_s = session_gap_s
@@ -88,6 +96,7 @@ class AppContext:
         self.version = 0
         self.raw_total = 0
         self.watcher: Optional[LogWatcher] = None
+        self.state.conversations.live_source = self.log_path
 
     # ------------------------------------------------------------ ingestion
     def handle_line(self, line: str, line_no: int) -> None:
@@ -202,6 +211,35 @@ class AppContext:
         snap["log_path"] = self.log_path
         return snap
 
+    def conversations(self) -> Dict:
+        """Session rail: one compact row per agent session, plus scan progress.
+
+        Deliberately *not* part of the SSE snapshot: the index can hold thousands
+        of requests and the tab polls it while it is visible, the same split
+        ``/api/hosts`` and ``/api/knowledge`` use.
+        """
+        snap = self.state.conversations.snapshot()
+        snap["log_path"] = self.log_path
+        snap["conversations_path"] = self.conversations_path
+        snap["payloads_dir"] = self.payloads_dir_path
+        return snap
+
+    def conversation(self, session_id: str) -> Optional[Dict]:
+        """One session: steps, runs, the reconstructed item history, charts."""
+        snap = self.state.conversations.conversation(session_id)
+        if snap is None:
+            return None
+        snap["log_path"] = self.log_path
+        return snap
+
+    def conversation_request(self, session_id: str, seq: int) -> Optional[Dict]:
+        """The raw request body behind one step (drawer deep-dive)."""
+        snap = self.state.conversations.request_payload(session_id, seq)
+        if snap is None:
+            return None
+        snap["log_path"] = self.log_path
+        return snap
+
     def snapshot(self) -> Dict:
         with self.lock:
             snap = self.state.snapshot()
@@ -221,6 +259,26 @@ class AppContext:
             follow=self.follow,
         )
         self.watcher.start()
+        self.start_scan()
+
+    def start_scan(self) -> None:
+        """Index the configured corpus off the request path.
+
+        A corpus is hundreds of MB of request bodies, so it is walked on its own
+        thread; the tab shows the progress from ``/api/conversations`` instead of
+        blocking the first paint.
+        """
+        index = self.state.conversations
+        if not (self.payloads_dir_path or self.conversations_path):
+            return
+
+        def run() -> None:
+            if self.payloads_dir_path:
+                index.scan_payloads_dir(self.payloads_dir_path, progress=True)
+            elif self.conversations_path:
+                index.scan(self.conversations_path, progress=True)
+
+        threading.Thread(target=run, name="conversation-scan", daemon=True).start()
 
     def stop(self) -> None:
         if self.watcher:
@@ -241,6 +299,8 @@ def create_app(
     poll_interval: float = 0.5,
     max_events: int = MAX_EVENTS,
     stale_after_s: float = STALE_AFTER_S,
+    conversations: Optional[str] = None,
+    payloads_dir: Optional[str] = None,
 ) -> FastAPI:
     web_dir = find_web_dir()
     ctx = AppContext(
@@ -251,6 +311,8 @@ def create_app(
         poll_interval=poll_interval,
         max_events=max_events,
         stale_after_s=stale_after_s,
+        conversations=conversations,
+        payloads_dir=payloads_dir,
     )
     app = FastAPI(title="LLM Router Log Viz")
     app.state.ctx = ctx
@@ -282,6 +344,24 @@ def create_app(
     @app.get("/api/diagnostics")
     async def diagnostics():
         return ctx.diagnostics()
+
+    @app.get("/api/conversations")
+    async def conversations():
+        return ctx.conversations()
+
+    @app.get("/api/conversation/{session_id}")
+    async def conversation(session_id: str):
+        detail = ctx.conversation(session_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"unknown session {session_id}")
+        return detail
+
+    @app.get("/api/conversation/{session_id}/request/{seq}/payload")
+    async def conversation_request(session_id: str, seq: int):
+        detail = ctx.conversation_request(session_id, seq)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"unknown request {session_id}#{seq}")
+        return detail
 
     @app.get("/api/events")
     async def events(
@@ -356,6 +436,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.5,
         help="Log poll interval in seconds (default: 0.5)",
     )
+    p.add_argument(
+        "--conversations",
+        default=None,
+        help=(
+            "Agent-history corpus: a router log file or a directory of rotated "
+            "logs whose request bodies are scanned for agent sessions"
+        ),
+    )
+    p.add_argument(
+        "--payloads-dir",
+        default=None,
+        help=(
+            "Directory of exported codex_payload_NNN.json documents "
+            "(llm-router-plugins payload_parser output); wins over --conversations"
+        ),
+    )
     return p
 
 
@@ -369,6 +465,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         poll_interval=args.poll_interval,
         max_events=args.max_events,
         stale_after_s=args.probe_stale_after,
+        conversations=args.conversations,
+        payloads_dir=args.payloads_dir,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 

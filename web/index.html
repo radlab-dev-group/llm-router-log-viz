@@ -6,7 +6,7 @@
   <title>LLM Router Log Viz</title>
   <!-- ?v= escapes the pre-tabs copies browsers still consider fresh; the
        server answers UI assets with Cache-Control: no-cache from now on. -->
-  <link rel="stylesheet" href="/style.css?v=ui-panels" />
+  <link rel="stylesheet" href="/style.css?v=agent-history" />
 </head>
 <body>
   <header class="topbar">
@@ -20,6 +20,7 @@
       <button type="button" class="tab" data-tab="agentic_codex">agentic_codex</button>
       <button type="button" class="tab" data-tab="agentic_knowledge">agentic_knowledge</button>
       <button type="button" class="tab" data-tab="diagnostics">diagnostics</button>
+      <button type="button" class="tab" data-tab="agent_history">agent_history</button>
     </nav>
     <div class="status-row">
       <button type="button" class="pill pill-btn" id="replay-pill" title="Odtwarzanie historyczne krok po kroku (R)"><span class="dot"></span><span id="replay-text">REPLAY OFF</span></button>
@@ -30,6 +31,7 @@
       <div class="meta knowledge-only" id="kn-meta">knowledge: <span id="knowledge-count" class="mono">—</span></div>
       <div class="meta knowledge-only" id="kn-worker-meta">worker: <span id="knowledge-worker" class="mono">—</span></div>
       <div class="meta diagnostics-only" id="diag-meta">incidenty: <span id="diag-count" class="mono">—</span></div>
+      <div class="meta history-only" id="hist-meta">historie: <span id="history-count" class="mono">—</span></div>
       <div class="meta codex-only" id="events-meta">events: <span id="event-count" class="mono">0</span></div>
       <div class="meta codex-only" id="last-meta">last: <span id="last-mode" class="mono">—</span></div>
       <div class="meta codex-only" id="req-meta">req: <span id="req-count" class="mono">0</span></div>
@@ -275,6 +277,72 @@
     </section>
   </main>
 
+  <!-- ========================================================= agent_history -->
+  <main id="view-agent_history" class="history-view">
+    <section class="panel panel-hist">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">AGENT HISTORIES</div>
+          <div class="panel-sub">sesje agenta wycięte z payloadów requestów — co robił i jak router go routował</div>
+        </div>
+        <div class="panel-actions hist-actions">
+          <input type="search" class="hist-search" id="hist-search"
+               placeholder="filtr: komenda / tekst / sesja" autocomplete="off" />
+          <select class="hist-sort" id="hist-sort" title="Sortowanie listy sesji">
+            <option value="recent">najnowsze</option>
+            <option value="requests">najwięcej requestów</option>
+            <option value="tools">najwięcej komend</option>
+          </select>
+          <label class="toggle"><input type="checkbox" id="hist-no-aux" /> bez aux</label>
+          <label class="toggle" title="Tylko polecenia i komendy — bez myślenia i wypowiedzi">
+            <input type="checkbox" id="hist-turns-only" /> tylko tury
+          </label>
+          <label class="toggle"><input type="checkbox" id="hist-no-reasoning" /> bez reasoning</label>
+          <label class="toggle" title="Zostaw tylko komendy, które nie wyszły z zerem">
+            <input type="checkbox" id="hist-failed-only" /> tylko błędy
+          </label>
+          <span class="muted" id="hist-note"></span>
+        </div>
+      </div>
+      <div class="hist-body">
+        <aside class="hist-rail" id="hist-rail">
+          <div class="hist-empty muted">brak historii — uruchom z <span class="mono">--conversations &lt;katalog&gt;</span></div>
+        </aside>
+        <div class="hist-main">
+          <div class="hist-session" id="hist-session"></div>
+          <div class="hist-ribbon-block">
+            <div class="section-label">ROUTING RIBBON — decyzje routera w czasie (klik = skok do requesta)</div>
+            <div class="hist-ribbon" id="hist-ribbon"></div>
+          </div>
+          <div class="hist-timeline" id="hist-timeline">
+            <div class="hist-empty muted">wybierz sesję z listy po lewej</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel panel-hist">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">CONTEXT / ACTIVITY</div>
+          <div class="panel-sub">wzrost kontekstu (ubytek = compaction / nowy run), narzędzia, kody wyjścia komend</div>
+        </div>
+        <div class="panel-actions"><span class="muted" id="hist-charts-note"></span></div>
+      </div>
+      <div class="hist-charts" id="hist-charts">
+        <div class="hist-empty muted">brak wybranej sesji</div>
+      </div>
+    </section>
+  </main>
+
+  <aside class="hist-drawer" id="hist-drawer" aria-label="szczegóły">
+    <div class="hist-drawer-head">
+      <div class="hist-drawer-title" id="hist-drawer-title">—</div>
+      <button type="button" class="hist-drawer-close" id="hist-drawer-close" title="Zamknij (Esc)">✕</button>
+    </div>
+    <div class="hist-drawer-body" id="hist-drawer-body"></div>
+  </aside>
+
   <footer class="footer">
     <span>llm-router-log-viz</span>
     <span class="muted">wizualizacja decyzji routingu z logów — nie wewnętrzny stan modelu</span>
@@ -311,6 +379,7 @@
     </button>
   </div>
 
-  <script src="/app.js?v=ui-panels"></script>
+  <script src="/app.js?v=agent-history"></script>
+  <script src="/agent_history.js?v=agent-history"></script>
 </body>
 </html>

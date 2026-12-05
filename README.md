@@ -304,6 +304,12 @@ sessions in ~5 s. The whole `codex/` corpus (841 requests, 219 MB) takes ~40 s.
   count, `short_id`, `cwd`, time span, routing modes, command count, failures,
   runs. Sorted newest-first / by requests / by commands; free-text search over
   commands, item texts and session titles.
+- **SESJE W CZASIE** — the same corpus on one time axis: one lane per session,
+  its bar spanning start → end and coloured by the mode the router picked most
+  (title generation and compaction drawn dim, evaluation labels folded in). Hover
+  for the session, click to select it; the axis carries five date ticks. The rail
+  is a list, this is *when* the agent worked — a corpus of 51 sessions over 35
+  days reads as a handful of working days instead of 51 rows.
 - **TURN BAR** — one block per turn of the selected session, as wide as the share
   of its requests the turn ate, carrying the prompt it answers plus that turn's
   requests, commands, failures and command wall time. Click jumps to the turn's

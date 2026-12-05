@@ -8,11 +8,11 @@
  * chains them into runs (a request whose input extends the previous one) and
  * de-duplicates the items by their stable id — this file renders that.
  *
- * Layout: a rail of sessions on the left, the reconstructed history in the
- * middle (a bar of turns, the routing ribbon, then the timeline itself: turn
- * headers, request dividers, tool calls with their measured exit code), the
- * context/activity charts below. The drawer on the right deep-dives one
- * request (raw payload) or one item.
+ * Layout: the whole corpus on one time axis at the top, a rail of sessions on
+ * the left, the reconstructed history in the middle (a bar of turns, the routing
+ * ribbon, then the timeline itself: turn headers, request dividers, tool calls
+ * with their measured exit code) and the context/activity charts below. The
+ * drawer on the right deep-dives one request (raw payload) or one item.
  *
  * It owns its own polling of /api/conversations: the SSE stream deliberately
  * does not carry histories, the same split /api/hosts and /api/knowledge use.
@@ -47,6 +47,9 @@
     rail: document.getElementById("cx-rail"),
     session: document.getElementById("cx-session"),
     turnbar: document.getElementById("cx-turnbar"),
+    map: document.getElementById("cx-map"),
+    mapAxis: document.getElementById("cx-map-axis"),
+    mapNote: document.getElementById("cx-map-note"),
     ribbon: document.getElementById("cx-ribbon"),
     timeline: document.getElementById("cx-timeline"),
     charts: document.getElementById("cx-charts"),
@@ -153,6 +156,80 @@
     return `<div class="cx-kv">` + pairs.filter((pair) => pair[1] != null && pair[1] !== "").map(
       ([key, value]) => `<div class="cx-kv-row"><span class="cx-kv-key">${esc(key)}</span><span class="cx-kv-val">${value}</span></div>`
     ).join("") + `</div>`;
+  }
+
+  // -------------------------------------------------------------- corpus map
+  // The rail is a list sorted by recency; this is the same corpus on one time
+  // axis, so "kiedy agent pracował" is one glance instead of 51 rows to scan.
+  function fmtTick(epoch, span) {
+    const date = new Date(epoch * 1000);
+    const pad = (value) => String(value).padStart(2, "0");
+    const day = `${pad(date.getDate())}.${pad(date.getMonth() + 1)}`;
+    if (span > 3 * 86400) return day;
+    if (span > 6 * 3600) return `${day} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  }
+
+  function renderMap() {
+    if (!els.map) return;
+    const rows = ((state.index || {}).sessions || []).filter(
+      (row) => row.start_epoch != null && row.end_epoch != null
+    );
+    if (!rows.length) {
+      els.map.innerHTML = '<span class="muted">brak sesji z czasem</span>';
+      if (els.mapAxis) els.mapAxis.innerHTML = "";
+      if (els.mapNote) els.mapNote.textContent = "";
+      return;
+    }
+    const first = Math.min(...rows.map((row) => row.start_epoch));
+    const last = Math.max(...rows.map((row) => row.end_epoch));
+    const span = Math.max(last - first, 1);
+    const lo = first - span * 0.02;
+    const hi = last + span * 0.02;
+    const at = (epoch) => ((epoch - lo) / (hi - lo)) * 100;
+    const ordered = rows.slice().sort((a, b) => a.start_epoch - b.start_epoch);
+    els.map.innerHTML = ordered.map((row) => {
+      const left = at(row.start_epoch);
+      const width = Math.max(at(row.end_epoch) - left, 0.35);
+      // Coloured by the mode the router picked most, with the evaluation labels
+      // folded in, so a session that was only ever labelled still reads as one.
+      const modes = Object.assign({}, row.modes || {});
+      for (const [mode, count] of Object.entries(row.gold_modes || {})) {
+        modes[mode] = (modes[mode] || 0) + count;
+      }
+      const dominant = Object.entries(modes).sort((a, b) => b[1] - a[1])[0];
+      const title = [
+        row.title || row.short_id,
+        `${row.requests} req · ${row.commands} cmd`,
+        row.failed ? `${row.failed} ✗` : "",
+        dominant ? dominant[0] : "brak decyzji",
+        row.short_id,
+      ].filter(Boolean).join(" · ");
+      const active = row.id === state.sessionId;
+      const bar = ["cx-map-bar", modeClass(dominant ? dominant[0] : "")];
+      if (row.aux_only) bar.push("is-aux");
+      if (active) bar.push("is-active");
+      return `<div class="cx-map-lane${active ? " is-active" : ""}" data-session="${esc(row.id)}">
+        <span class="${bar.join(" ")}" style="left:${left.toFixed(3)}%;width:${width.toFixed(3)}%"
+          title="${esc(title)}"></span>
+      </div>`;
+    }).join("");
+    if (els.mapAxis) {
+      const ticks = 5;
+      els.mapAxis.innerHTML = Array.from({ length: ticks }, (_, index) => {
+        const share = index / (ticks - 1);
+        const shift = index === 0 ? "none" : (index === ticks - 1 ? "translateX(-100%)" : "translateX(-50%)");
+        const label = fmtTick(lo + (hi - lo) * share, span);
+        return `<span class="cx-map-tick mono" style="left:${(share * 100).toFixed(1)}%;`
+          + `transform:${shift}">${esc(label)}</span>`;
+      }).join("");
+    }
+    if (els.mapNote) {
+      const days = span / 86400;
+      const requests = rows.reduce((sum, row) => sum + (row.requests || 0), 0);
+      els.mapNote.textContent = ` · ${rows.length} sesji · ${requests} req · ${
+        days >= 2 ? `${Math.round(days)} dni` : fmtDuration(span * 1000)}`;
+    }
   }
 
   // ---------------------------------------------------------------------- rail
@@ -846,6 +923,7 @@
         if (!body) return;
         state.index = body;
         renderRail();
+        renderMap();
         renderNote();
         renderHeaderChip();
       })
@@ -883,6 +961,7 @@
     state.payloads = {};
     closeDrawer();
     renderRail();
+    renderMap();
     renderDetail();
     refreshDetail(true);
   }
@@ -907,6 +986,13 @@
     els.rail.addEventListener("click", (event) => {
       const card = event.target.closest(".cx-card");
       if (card && card.dataset.session) select(card.dataset.session);
+    });
+  }
+
+  if (els.map) {
+    els.map.addEventListener("click", (event) => {
+      const lane = event.target.closest(".cx-map-lane");
+      if (lane && lane.dataset.session) select(lane.dataset.session);
     });
   }
 

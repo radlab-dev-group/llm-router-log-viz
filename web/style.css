@@ -630,6 +630,26 @@ body:not([data-tab="codex_history"]) .status-row .meta.codex-history-only { disp
 
 /* The turn bar: one block per human instruction, wide as the share of requests
    it ate. It sits above the routing ribbon because it is the coarser view. */
+.cx-map-block { display: flex; flex-direction: column; gap: 3px; margin-bottom: 8px; }
+.cx-map {
+  display: flex; flex-direction: column; gap: 1px;
+  max-height: 190px; overflow-y: auto; padding: 1px 0;
+}
+.cx-map-lane {
+  position: relative; height: 8px; border-radius: 2px; background: rgba(255,255,255,0.025);
+  cursor: pointer;
+}
+.cx-map-lane:hover { background: rgba(255,255,255,0.06); }
+.cx-map-lane.is-active { background: var(--mint-bg); box-shadow: inset 0 0 0 1px var(--mint-border); }
+.cx-map-bar {
+  position: absolute; top: 0; bottom: 0; min-width: 3px; border-radius: 2px;
+  border-width: 1px; border-style: solid;
+}
+/* Title generation and compaction only: real, but not work worth eyeballing. */
+.cx-map-bar.is-aux { opacity: 0.45; }
+.cx-map-lane.is-active .cx-map-bar.is-active { border-color: var(--fg-strong); }
+.cx-map-axis { position: relative; height: 15px; }
+.cx-map-tick { position: absolute; top: 2px; font-size: 10px; color: var(--fg-faint); white-space: nowrap; }
 
 .cx-turns-block { display: flex; flex-direction: column; gap: 4px; }
 .cx-turnbar { display: flex; gap: 3px; overflow-x: auto; padding-bottom: 2px; }

@@ -710,6 +710,12 @@ body:not([data-tab="codex_history"]) .status-row .meta.codex-history-only { disp
   font-family: var(--mono); font-size: 10px; color: var(--fg-faint);
   letter-spacing: 0.06em; text-transform: uppercase; margin: 6px 0 0;
 }
+/* A run of requests a filter emptied: one thin row, not N empty dividers. */
+.cx-gap {
+  font-family: var(--mono); font-size: 10.5px; color: var(--fg-faint);
+  padding: 1px 8px; border-radius: 4px; cursor: pointer;
+}
+.cx-gap:hover { color: var(--fg-dim); background: rgba(255,255,255,0.05); }
 .cx-step {
   display: flex; align-items: center; gap: 7px; flex-wrap: wrap; cursor: pointer;
   border: 1px dashed var(--line); border-left: 3px solid var(--line);

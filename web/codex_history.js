@@ -109,6 +109,14 @@
     return seconds < 60 ? `${Number(seconds).toFixed(1)}s` : fmtDuration(seconds * 1000);
   }
 
+  function requestsWord(count) {
+    const tens = count % 10;
+    const hundreds = count % 100;
+    if (count === 1) return "request";
+    if (tens >= 2 && tens <= 4 && (hundreds < 12 || hundreds > 14)) return "requesty";
+    return "requestów";
+  }
+
   // A command's own report: exit code, wall time and the "Original token count"
   // of its output — the last is what a 500 KB pytest dump costs the context.
   // A nested output is folded into its call, an orphan one stands alone.
@@ -559,6 +567,26 @@
     return true;
   }
 
+  // A filter narrows the *items*, never the requests: a request whose whole
+  // batch was filtered out still happened, and the reader deserves to know it
+  // passed. Under a filter such a request collapses into one thin row instead
+  // of a divider with nothing under it.
+  function narrowing() {
+    const flags = state.flags;
+    return Boolean(state.query) || flags.turnsOnly || flags.messagesOnly
+      || flags.noReasoning || flags.failedOnly;
+  }
+
+  function gapHtml(from, to) {
+    const count = to - from + 1;
+    const span = from === to ? `#${from}` : `#${from}–#${to}`;
+    const title = count === 1
+      ? `request ${span} nie niesł nic, co przeszło przez filtr — klik otwiera go w szufladzie`
+      : `requesty ${span} nie niosły nic, co przeszło przez filtr — klik otwiera #${from}`;
+    return `<div class="cx-gap" data-kind="step" data-step="${from}" title="${esc(title)}">`
+      + `⋯ ${count} ${requestsWord(count)} bez trafień (${span})</div>`;
+  }
+
   function entryHtml(entry) {
     if (entry.type === "message" && entry.role === "developer") {
       return `<details class="cx-item dev" data-kind="item" data-key="${esc(entry.key)}" data-step="${entry.step}">
@@ -704,15 +732,33 @@
     const scrollTop = els.timeline.scrollTop;
     const atBottom = els.timeline.scrollTop + els.timeline.clientHeight >= els.timeline.scrollHeight - 24;
     const out = [];
+    const narrow = narrowing();
+    let kept = 0;
+    let gapFrom = 0;
+    let gapTo = 0;
     for (const step of detail.steps) {
       const batch = (byStep.get(step.seq) || []).filter(keepEntry);
       if (batch.length) {
+        if (gapFrom) {
+          out.push(gapHtml(gapFrom, gapTo));
+          gapFrom = 0;
+          gapTo = 0;
+        }
         out.push(batchLabel(step));
         out.push(batch.map(entryHtml).join(""));
+        out.push(stepHtml(step));
+        kept += batch.length;
+      } else if (narrow) {
+        if (!gapFrom) gapFrom = step.seq;
+        gapTo = step.seq;
+      } else {
+        out.push(stepHtml(step));
       }
-      out.push(stepHtml(step));
     }
-    els.timeline.innerHTML = out.join("");
+    if (gapFrom) out.push(gapHtml(gapFrom, gapTo));
+    els.timeline.innerHTML = (narrow && !kept)
+      ? '<div class="cx-empty muted">brak trafień dla filtra</div>'
+      : out.join("");
     // A growing session must not yank the reader back to the top.
     els.timeline.scrollTop = atBottom ? els.timeline.scrollHeight : scrollTop;
   }

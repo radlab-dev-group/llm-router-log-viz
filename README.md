@@ -322,6 +322,10 @@ sessions in ~5 s. The whole `codex/` corpus (841 requests, 219 MB) takes ~40 s.
   mode badge, item count and `+delta`, tool calls, failures, source
   `file:line`, `run`/`turn`), reasoning, assistant messages, and every tool call
   with its output and exit code. `Esc` closes the drawer.
+  A filter narrows the items, never the requests: a request whose whole batch
+  empties still happened, so under a filter it collapses into one thin row —
+  `⋯ 5 requestów bez trafień (#32–#36)` — instead of a divider with nothing under
+  it. Click such a row to open that request in the drawer.
 - **CONTEXT / ACTIVITY** — context growth per request (a drop is a compaction or
   a new run), plus bar charts of routing mode, tool mix, command categories and
   command exit codes.

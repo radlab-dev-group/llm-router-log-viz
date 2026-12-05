@@ -129,6 +129,26 @@ def test_block_reader_drops_an_interrupted_body_and_counts_it():
     assert reader.dropped == 1
 
 
+def test_is_body_line_separates_a_body_from_an_interleaved_logger():
+    """Asked after ``feed``, the buffer says which lines were not log lines."""
+    reader = PayloadBlockReader()
+    lines = [
+        f"{TS1} INFO llm_router_api.endpoints.endpoint_i: {{",
+        '  "model": "auto_codex",',
+        f"{TS1} DEBUG urllib3.connectionpool: Starting new HTTP connection (1): host:1",
+        "}",
+        f"{TS2} INFO llm_router_plugins.routing.codex Codex routing: mode=implement",
+    ]
+    kinds = []
+    for number, line in enumerate(lines, 1):
+        reader.feed(line, line_no=number)
+        kinds.append(reader.is_body_line(line))
+    # The opener and the body line belong to the block; the interleaved logger
+    # dropped it, so its line is a log line again.
+    assert kinds == [True, True, False, False, False]
+    assert reader.blocks == 0 and reader.dropped == 1
+
+
 def test_iter_log_records_yields_payloads_and_decisions_in_stream_order():
     log = _write_log(Path("/tmp") / "conv_iter", history_log(), "router.log")
     records = list(iter_log_records(log))
@@ -234,6 +254,30 @@ def test_duplicate_requests_are_counted_not_stored_twice(tmp_path):
     assert first["requests"] == 4 and first["sessions"] == 1
     # Every file reports the requests it holds; only the copy added none.
     assert [(row["requests"], row["new"]) for row in index.snapshot()["files"]] == [(4, 4), (4, 0)]
+
+
+QUOTED = message(
+    "msg_quote",
+    "assistant",
+    "Router zalogował: Codex routing: mode=review source=phase model=qwen/x "
+    "similarity=1.000 class=main reason=cytat",
+)
+
+
+def test_a_decision_quoted_inside_a_body_is_not_a_decision(tmp_path):
+    """A body quotes whatever the agent read; measured: 48 of 334 such lines."""
+    lines = block([], payload(BASE_ITEMS), TS1)
+    lines += block([], payload(BASE_ITEMS + [QUOTED]), TS2)
+    lines.append(DECISION)
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate("\n".join(lines).splitlines(), 1):
+        index.ingest_line(line, line_no=number)
+
+    steps = index.conversation("t-1")["steps"]
+    # The quote arrives while request #1 is still undecided and would otherwise
+    # be attached to it; the decision line below the bodies belongs to request #2.
+    assert [step["mode"] for step in steps] == [None, "implement"]
+    assert len(steps) == 2
 
 
 def test_aux_request_gets_its_own_session_and_a_flag(tmp_path):

@@ -67,6 +67,11 @@ AUX_MODES = ("aux_title", "compaction")
 
 
 # --------------------------------------------------------------- block reader
+def _opens_body(match: Optional["re.Match"]) -> bool:
+    """True when a matched log line's message ends with the ``{`` of a body."""
+    return match is not None and match.group("msg").rstrip().endswith("{")
+
+
 class PayloadBlockReader:
     """Reassembles the pretty-printed request body a router log is made of.
 
@@ -91,6 +96,21 @@ class PayloadBlockReader:
     @property
     def pending(self) -> bool:
         return bool(self._buffer)
+
+    def is_body_line(self, line: str) -> bool:
+        """True when *line* belonged to a request body, not to the log stream.
+
+        Call it with the line that was just :meth:`feed`: while a body is still
+        buffered, every line it has not closed belongs to it; a line that looks
+        like a log line instead made the reader *drop* the block, so that line
+        really did come from another logger.
+
+        This matters because a body quotes whatever the agent had read: a README
+        documenting the ``Codex routing:`` format, a tool output that pasted a
+        log, a source file with ``mode= %s`` in it. One recorded log holds 334
+        ``Codex routing:`` lines of which 48 sit inside bodies.
+        """
+        return bool(self._buffer) or _opens_body(LOG_LINE_RE.match(line))
 
     def _reset(self) -> None:
         self._buffer = []
@@ -125,7 +145,7 @@ class PayloadBlockReader:
                 self.truncated += 1
                 self._reset()
             return None
-        if match is not None and match.group("msg").rstrip().endswith("{"):
+        if _opens_body(match):
             self._start_line = line_no
             self._start_ts = match.group("ts") or ""
             self._start_offset = offset
@@ -152,13 +172,14 @@ def iter_log_records(path: Any, reader: Optional[PayloadBlockReader] = None) -> 
                 break
             number += 1
             line = raw.decode("utf-8", "replace").rstrip("\n")
-            if is_codex_routing_line(line):
-                decision = parse_codex_routing_line(line, line_no=number)
-                if decision is not None:
-                    yield {"kind": "decision", "decision": decision.to_dict(), "line": number, "ts": decision.ts}
             block = reader.feed(line, line_no=number, offset=offset)
             if block is not None:
                 yield {"kind": "payload", **block}
+            elif not reader.is_body_line(line) and is_codex_routing_line(line):
+                # A `Codex routing:` line inside a body is a quote, not a decision.
+                decision = parse_codex_routing_line(line, line_no=number)
+                if decision is not None:
+                    yield {"kind": "decision", "decision": decision.to_dict(), "line": number, "ts": decision.ts}
 
 
 def _rotation_index(name: str) -> int:
@@ -326,10 +347,6 @@ class ConversationIndex:
         """
         source = source or self.live_source
         block = self._reader.feed(line, line_no=line_no, offset=None)
-        decision = None
-        if is_codex_routing_line(line):
-            parsed = parse_codex_routing_line(line, line_no=line_no)
-            decision = parsed.to_dict() if parsed is not None else None
         step = None
         if block is not None:
             payload = _loads_body(block["text"])
@@ -341,10 +358,21 @@ class ConversationIndex:
                     payload=payload,
                     body=block["text"],
                 )
-        if decision is not None:
-            self.add_decision(decision, source=source)
+        elif not self._reader.is_body_line(line) and is_codex_routing_line(line):
+            # A `Codex routing:` line inside a body is a quote, not a decision.
+            parsed = parse_codex_routing_line(line, line_no=line_no)
+            if parsed is not None:
+                self.add_decision(parsed.to_dict(), source=source)
         return step
 
+    def is_body_line(self, line: str) -> bool:
+        """True when *line* is part of a logged request body, not a log line.
+
+        Ask after :meth:`ingest_line` has fed it. The router spreads one request
+        over many lines and a body quotes whatever the agent had read, so those
+        lines carry no routing decision, no provider line and no diagnostics.
+        """
+        return self._reader.is_body_line(line)
 
     # ------------------------------------------------------------- deep view
     def _remember_body(self, key: Tuple[str, int], text: str) -> None:

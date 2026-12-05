@@ -148,10 +148,17 @@ class DashboardState:
         they are folded into the host registry here as well; that keeps a
         single ingestion entry point for every line of the log.
         """
+        # The block reader goes first: it owns the one fact every other reader
+        # needs. A request body is logged over many lines and quotes whatever
+        # the agent had read -- a README documenting the `Codex routing:`
+        # format, a tool output that pasted a log -- so the lines between the
+        # braces are not log lines and must not reach anyone.
+        self.conversations.ingest_line(line, line_no=line_no)
+        if self.conversations.is_body_line(line):
+            return None
         self.hosts.ingest(line, line_no=line_no)
         self.knowledge.ingest(line, line_no=line_no)
         self.diagnostics.ingest(line, line_no=line_no)
-        self.conversations.ingest_line(line, line_no=line_no)
         result = self.requests.ingest(line, line_no=line_no)
         if result is None:
             return None

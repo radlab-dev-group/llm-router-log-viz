@@ -1,0 +1,335 @@
+"""Agent histories: block recovery, session/run chaining, API-shaped views."""
+import json
+
+from pathlib import Path
+
+from llm_router_log_viz.conversations import (
+    ConversationIndex,
+    PayloadBlockReader,
+    collect_log_files,
+    iter_log_records,
+    normalize_decision,
+)
+from llm_router_log_viz.parser import parse_codex_routing_line as parse_routing_line
+
+TS1 = "2026-12-01 10:00:00,100"
+TS2 = "2026-12-01 10:00:04,200"
+TS3 = "2026-12-01 10:00:09,300"
+TS4 = "2026-12-01 10:00:15,400"
+
+DECISION = (
+    "2026-12-01 10:00:01,000 INFO [llm_router_plugins.routing.codex] Codex routing: "
+    "mode=implement source=phase model=qwen/Qwen3.8-27B similarity=0.910 class=main "
+    "reason=apply patch evidence=command memory=hit semantic=-"
+)
+AUX_DECISION = (
+    "2026-12-01 10:01:00,000 INFO [llm_router_plugins.routing.codex] Codex routing: "
+    "mode=aux_title source=phase model=qwen/Qwen3.8-27B similarity=1.000 class=aux_title "
+    "reason=title evidence=- memory=- semantic=-"
+)
+
+
+def message(item_id, role, text):
+    return {"type": "message", "id": item_id, "role": role,
+            "content": [{"type": "input_text", "text": text}]}
+
+
+def call(item_id, call_id, cmd, name="exec_command"):
+    return {"type": "function_call", "id": item_id, "name": name, "call_id": call_id,
+            "arguments": json.dumps({"cmd": cmd, "workdir": "/srv/repo"})}
+
+
+def output(item_id, call_id, exit_code=0, wall=0.5, tokens=10):
+    return {"type": "function_call_output", "id": item_id, "call_id": call_id,
+            "output": (f"Chunk ID: 1\nWall time: {wall} seconds\n"
+                       f"Process exited with code {exit_code}\n"
+                       f"Original token count: {tokens}\nOutput:\nok\n")}
+
+
+def reasoning(item_id, text="Sprawdzam repo."):
+    return {"type": "reasoning", "id": item_id, "summary": [],
+            "content": [{"type": "reasoning_text", "text": text}]}
+
+
+ENV = message("msg_env", "user", "<environment_context>\n  <cwd>/srv/repo</cwd>\n</environment_context>")
+PROMPT = message("msg_prompt", "user", "napraw testy i pokaż diff")
+DEV = message("msg_dev", "developer", "You are a coding agent running in the Codex CLI")
+
+
+def payload(items, thread="t-1", model="auto_codex", **extra):
+    body = {
+        "model": model,
+        "instructions": "instrukcje",
+        "input": items,
+        "tools": [{"type": "function", "name": "exec_command"}],
+        "prompt_cache_key": thread,
+        "client_metadata": {"thread_id": thread, "turn_id": "turn-1", "root_turn_id": "root-1"},
+    }
+    body.update(extra)
+    return body
+
+
+def block(_unused, payload_body, ts):
+    """One logged request: the header line ending in ``{``, then the body.
+
+    ``json.dumps`` opens with its own ``{`` line, which the header line already
+    carries, so it is dropped here exactly like the router's pretty printer.
+    """
+    text = json.dumps(payload_body, indent=2, ensure_ascii=False)
+    return [f"{ts} INFO llm_router_api.endpoints.endpoint_i: {{"] + text.split("\n")[1:]
+
+
+BASE_ITEMS = [DEV, ENV, PROMPT]
+CHAIN = BASE_ITEMS + [reasoning("rs_1"), call("fc_1", "call_1", "pytest -q"),
+                      output("fco_1", "call_1", exit_code=0)]
+DEEPER = CHAIN + [message("msg_a1", "assistant", "Jeden test padł."),
+                  call("fc_2", "call_2", "git diff"), output("fco_2", "call_2", exit_code=1)]
+# A compaction rewrites the history: same thread, a brand new item chain.
+COMPACTED = [DEV, ENV, PROMPT, message("msg_summary", "user", "Podsumowanie kontekstu."),
+             call("fc_3", "call_3", "ls -la"), output("fco_3", "call_3")]
+
+
+def history_log():
+    lines = []
+    lines += block(lines, payload(BASE_ITEMS), TS1)
+    lines.append(DECISION)
+    lines += block(lines, payload(CHAIN), TS2)
+    lines += block(lines, payload(DEEPER), TS3)
+    lines += block(lines, payload(COMPACTED, thread="t-1"), TS4)
+    lines.append("2026-12-01 10:00:20,000 DEBUG llm_router_api.core.lb: unrelated line")
+    return "\n".join(lines) + "\n"
+
+
+def interrupted_log():
+    """A body whose middle is interrupted by another logger: dropped, not guessed."""
+    body = json.dumps(payload(BASE_ITEMS), indent=2).split("\n")
+    lines = [f"{TS1} INFO llm_router_api.endpoints.endpoint_i: {{"] + body[:5]
+    lines.append(f"{TS1} DEBUG urllib3.connectionpool: Starting new HTTP connection (1): host:1")
+    lines += body[5:]
+    return "\n".join(lines) + "\n"
+
+
+def test_block_reader_closes_on_a_lone_brace():
+    reader = PayloadBlockReader()
+    lines = history_log().splitlines()
+    closed = [reader.feed(line, line_no=index) for index, line in enumerate(lines, 1)]
+    blocks = [block for block in closed if block]
+    assert len(blocks) == 4
+    assert blocks[0]["line"] == 1
+    assert blocks[0]["ts"] == TS1
+    assert json.loads(blocks[0]["text"])["model"] == "auto_codex"
+    assert reader.dropped == 0 and reader.truncated == 0
+
+
+def test_block_reader_drops_an_interrupted_body_and_counts_it():
+    reader = PayloadBlockReader()
+    for index, line in enumerate(interrupted_log().splitlines(), 1):
+        reader.feed(line, line_no=index)
+    assert reader.blocks == 0
+    assert reader.dropped == 1
+
+
+def test_iter_log_records_yields_payloads_and_decisions_in_stream_order():
+    log = _write_log(Path("/tmp") / "conv_iter", history_log(), "router.log")
+    records = list(iter_log_records(log))
+    kinds = [record["kind"] for record in records]
+    assert kinds.count("payload") == 4
+    assert kinds.count("decision") == 1
+    # The decision follows the request it belongs to.
+    assert kinds.index("decision") == 1
+    assert records[0]["offset"] == 0
+    assert records[0]["line"] == 1
+    assert records[0]["ts"] == TS1
+
+
+def test_collect_log_files_walks_rotations_oldest_first(tmp_path):
+    for name in ("llm-router.log", "llm-router.log.1", "llm-router.log.10", "llm-router.log.2", "other.log"):
+        (tmp_path / name).write_text("x\n", encoding="utf-8")
+    names = [path.name for path in collect_log_files(tmp_path)]
+    assert names == ["llm-router.log.10", "llm-router.log.2", "llm-router.log.1", "llm-router.log", "other.log"]
+
+
+def test_live_ingest_chains_runs_and_attaches_decisions(tmp_path):
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate(history_log().splitlines(), 1):
+        index.ingest_line(line, line_no=number)
+
+    snapshot = index.snapshot()
+    assert snapshot["totals"]["requests"] == 4
+    assert len(snapshot["sessions"]) == 1
+    row = snapshot["sessions"][0]
+    assert row["thread"] == "t-1"
+    assert row["title"] == "napraw testy i pokaż diff"
+    assert row["cwd"] == "/srv/repo"
+    assert row["commands"] == 3
+    assert row["failed"] == 1
+    assert row["modes"] == {"implement": 1}
+    # The compaction starts a new item chain: 2 runs, 1 turn.
+    assert row["runs"] == 2
+    assert row["turns"] == 1
+
+    detail = index.conversation("t-1")
+    steps = detail["steps"]
+    assert [step["seq"] for step in steps] == [1, 2, 3, 4]
+    assert [step["n_items"] for step in steps] == [3, 6, 9, 6]
+    # delta = items this request introduced to the session (the first one brings
+    # the whole starting context, the rest are the agent's own steps).
+    assert [step["delta"] for step in steps] == [3, 3, 3, 3]
+    assert steps[0]["mode"] == "implement"
+    assert steps[0]["run"] == 0 and steps[3]["run"] == 1
+    # A prompt is read off the items this request *added*, so the restarted run
+    # reports the user message the compaction put in front of the agent.
+    assert steps[3]["prompt"] == "Podsumowanie kontekstu."
+
+    entries = detail["entries"]
+    by_type = {}
+    for entry in entries:
+        by_type.setdefault(entry["type"], []).append(entry)
+    assert len(by_type["function_call"]) == 3
+    # Every result is nested under its call, none is listed twice.
+    assert all(entry.get("output") for entry in by_type["function_call"])
+    assert "function_call_output" not in by_type
+    failed = [entry for entry in by_type["function_call"] if entry["output"]["exit_code"] == 1]
+    assert len(failed) == 1
+    assert failed[0]["summary"] == "git diff"
+    assert failed[0]["category"] == "git"
+
+    charts = detail["charts"]
+    assert [point["items"] for point in charts["context"]] == [3, 6, 9, 6]
+    assert charts["tools"][0]["name"] == "exec_command"
+    assert {row["code"] for row in charts["exits"]} == {"0", "1"}
+    assert {"implement"} >= {row["mode"] for row in charts["modes"]}
+
+
+def test_request_payload_is_read_back_from_the_source_file(tmp_path):
+    path = _write_log(tmp_path, history_log(), "router.log")
+    index = ConversationIndex()
+    index.scan(path)
+    # The scan knows byte offsets, so the drawer never needs the body cache.
+    body = index.request_payload("t-1", 3)
+    assert body["origin"] == "offset"
+    assert len(body["payload"]["input"]) == 9
+    assert body["step"]["mode"] is None
+    assert body["tools"] == ["exec_command"]
+    assert index.request_payload("t-1", 99) is None
+
+
+def test_request_payload_falls_back_to_the_cached_body(tmp_path):
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate(history_log().splitlines(), 1):
+        index.ingest_line(line, line_no=number)
+    body = index.request_payload("t-1", 2)
+    assert body["origin"] == "cache"
+    assert [item["id"] for item in body["payload"]["input"]][:3] == ["msg_dev", "msg_env", "msg_prompt"]
+
+
+def test_duplicate_requests_are_counted_not_stored_twice(tmp_path):
+    text = history_log()
+    index = ConversationIndex()
+    first = index.scan(_write_log(tmp_path, text, "a.log"))
+    # The same file copied into another directory (the corpus ships copies).
+    index.scan(_write_log(tmp_path / "copy", text, "b.log"))
+    assert index.snapshot()["totals"]["duplicates"] == 4
+    assert index.snapshot()["totals"]["requests"] == 4
+    assert first["requests"] == 4 and first["sessions"] == 1
+    # Every file reports the requests it holds; only the copy added none.
+    assert [(row["requests"], row["new"]) for row in index.snapshot()["files"]] == [(4, 4), (4, 0)]
+
+
+def test_aux_request_gets_its_own_session_and_a_flag(tmp_path):
+    lines = block([], payload([DEV, ENV, message("msg_t", "user", "Generate a title")],
+                             thread="t-aux", text={"format": {"type": "json_schema"}}), TS1)
+    lines.append(AUX_DECISION)
+    index = ConversationIndex()
+    index.scan(_write_log(tmp_path, "\n".join(lines) + "\n", "aux.log"))
+    row = index.snapshot()["sessions"][0]
+    assert row["thread"] == "t-aux"
+    assert row["aux_only"] is True
+    assert row["modes"] == {"aux_title": 1}
+    assert row["aux"] == 1
+
+
+def test_scan_payloads_dir_reads_exported_documents(tmp_path):
+    doc = {
+        "id": 7,
+        "source": "agents-conversation/codex/conv-01/full-session.log",
+        "line": 4211,
+        "logged_at": "2026-10-09 03:51:10,604",
+        "trigger": "auto_codex",
+        "routed": True,
+        "decision": {"mode": "git_review", "model": "qwen/Qwen3.8-27B", "layer": "phase",
+                     "similarity": 1.0, "class": "main", "reason": "git log",
+                     "evidence": "command", "gold_label": "git_review"},
+        "recorded": {"mode": "implement", "source": "fallback"},
+        "payload": payload(BASE_ITEMS + [reasoning("rs_x")], thread="t-doc"),
+    }
+    (tmp_path / "codex_payload_007.json").write_text(json.dumps(doc), encoding="utf-8")
+    index = ConversationIndex()
+    # The gold export routes nothing: the router never decided, only the
+    # evaluation labelled the request. That decision must still be attached.
+    unrouted = dict(doc, id=8, line=4212, routed=False, recorded=None,
+                    decision={"mode": None, "model": "qwen/Qwen3.8-27B", "layer": None,
+                              "similarity": None, "class": None, "reason": None,
+                              "evidence": None, "gold_label": "implement"})
+    unrouted["payload"] = payload(BASE_ITEMS + [reasoning("rs_y")], thread="t-doc")
+    (tmp_path / "codex_payload_008.json").write_text(json.dumps(unrouted), encoding="utf-8")
+    # A gold-only *title* session: the rail must still know it is aux, or the
+    # "bez aux" toggle would leave every title generator in the list.
+    title_doc = dict(doc, id=9, line=4213, routed=False, recorded=None,
+                     decision={"mode": None, "model": "qwen/Qwen3.8-27B", "layer": None,
+                               "similarity": None, "class": None, "reason": None,
+                               "evidence": None, "gold_label": "aux_title"})
+    title_doc["payload"] = payload(BASE_ITEMS + [reasoning("rs_z")], thread="t-gold-aux")
+    (tmp_path / "codex_payload_009.json").write_text(json.dumps(title_doc), encoding="utf-8")
+    result = index.scan_payloads_dir(tmp_path)
+    assert result["files"] == 3 and result["requests"] == 3
+    assert [(row["requests"], row["new"])
+            for row in index.snapshot()["files"]] == [(1, 1), (1, 1), (1, 1)]
+    rows = {row["thread"]: row for row in index.snapshot()["sessions"]}
+    row = rows["t-doc"]
+    assert row["thread"] == "t-doc"
+    assert row["routed"] == 1
+    assert row["modes"] == {"git_review": 1}
+    assert row["gold_modes"] == {"implement": 1}
+    assert row["aux_only"] is False
+    assert rows["t-gold-aux"]["gold_modes"] == {"aux_title": 1}
+    assert rows["t-gold-aux"]["aux"] == 1
+    assert rows["t-gold-aux"]["aux_only"] is True
+    detail = index.conversation("t-doc")
+    step = detail["steps"][0]
+    assert step["mode"] == "git_review"
+    assert step["gold_label"] == "git_review"
+    assert step["recorded_mode"] == "implement"
+    second = detail["steps"][1]
+    assert second["mode"] is None and second["routed"] is False
+    assert second["gold_label"] == "implement"
+    body = index.request_payload("t-doc", 1)
+    assert body["origin"] == "export"
+    assert len(body["payload"]["input"]) == 4
+
+
+def test_normalize_decision_accepts_both_shapes():
+    event = parse_routing_line(DECISION, line_no=10).to_dict()
+    normalized = normalize_decision(event)
+    assert normalized["mode"] == "implement"
+    assert normalized["class"] == "main"
+    assert normalized["reason"] == "apply patch"
+    assert normalized["line_no"] == 10
+    assert normalize_decision({"request_class": "main", "reason": "x"})["class"] == "main"
+    assert normalize_decision(None) is None
+    assert normalize_decision({"mode": None, "layer": None, "reason": None}) is None
+    # The gold export labels requests the router never routed: no mode, no
+    # layer, no reason -- but the evaluation label has to survive.
+    gold_only = normalize_decision({"mode": None, "layer": None, "model": "qwen/x",
+                                    "gold_label": "aux_title"})
+    assert gold_only is not None
+    assert gold_only["mode"] is None and gold_only["gold_label"] == "aux_title"
+    assert normalize_decision({"model": "qwen/x"}) is None
+
+
+def _write_log(path, text, name=None):
+    """Write a router log; ``name`` places it inside the ``path`` directory."""
+    target = Path(path) if name is None else Path(path) / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    return target

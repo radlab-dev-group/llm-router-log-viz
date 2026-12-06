@@ -278,13 +278,30 @@ class RouterEventLog:
         if request_id:
             event.request_id = request_id
 
-        if self.open_request is not None and self.open_request.routing is None:
+        # The id first. A decision arrives after the ``[POST]`` that opened its
+        # request and after that request's body, and between the two the router
+        # logs whatever else was in flight -- so the open slot can belong to a
+        # different request by the time the decision lands, and filling it would
+        # split one request across two records.
+        by_id = self._by_id(request_id)
+        if by_id is not None and by_id.routing is not None:
+            by_id = None
+        if by_id is not None:
+            record = by_id
+        elif self.open_request is not None and self.open_request.routing is None:
             record = self.open_request
+        else:
+            record = None
+        if record is not None:
             record.routing = event
             if not record.ts:
                 record.ts = event.ts
             if record.ts_epoch is None:
                 record.ts_epoch = ts_epoch
+            if record is self.open_request or by_id is not None:
+                # The decision is what makes the request decided; a record found
+                # by id is now the one in flight.
+                self.open_request = record
             return self.touch(self._named(record, request_id))
 
         # No open request slot. If earlier decisions are queued (their
@@ -312,6 +329,21 @@ class RouterEventLog:
         self.requests.append(record)
         self.open_request = record
         return self.touch(self._named(record, request_id))
+
+    def _by_id(self, request_id: str) -> Optional[RequestRecord]:
+        """The record the router's own id names, newest first.
+
+        The id is on every line of a request's life, so a decision, a backend
+        and a reply can each find *their* request instead of taking whatever
+        slot happens to be open -- which is the difference between a log with
+        one request in flight and one with four gunicorn workers' worth.
+        """
+        if not request_id:
+            return None
+        for record in reversed(self.requests):
+            if record.request_id == request_id:
+                return record
+        return None
 
     @staticmethod
     def _named(record: RequestRecord, request_id: str) -> RequestRecord:
@@ -392,8 +424,11 @@ class RouterEventLog:
         host: str,
         ts: str = "",
         ts_epoch: Optional[float] = None,
+        request_id: str = "",
     ) -> Optional[RequestRecord]:
-        record = self.open_request
+        # The host is the one field a wrong record cannot take back, so the id
+        # is asked for first here too.
+        record = self._by_id(request_id) or self.open_request
         if record is None:
             return None
         record.config_id = config_id
@@ -466,7 +501,12 @@ class RouterEventLog:
         if duration_ms is None and base_epoch is not None and ts_epoch is not None:
             duration_ms = round(max(0.0, (ts_epoch - base_epoch) * 1000.0), 1)
         record.duration_ms = duration_ms
-        self.open_request = None
+        # Only the record that *was* in flight leaves the slot. A reply answered
+        # another request -- the router has four workers, so replies arrive out
+        # of order -- and clearing the slot then would leave the request whose
+        # decision is still to come without one.
+        if self.open_request is record:
+            self.open_request = None
         return self.touch(record)
 
     def _match_response(
@@ -480,21 +520,20 @@ class RouterEventLog:
         against the record's chosen host, then fall back to the most recently
         opened request.
         """
+        # Nothing here moves the open slot: ``add_response`` closes the slot
+        # only when the reply answered the request that held it.
         candidates = [self.open_request] if self.open_request else []
         candidates.extend(self.requests)
         if request_id:
             for record in reversed(candidates):
                 if record.status is None and record.request_id == request_id:
-                    self.open_request = record
                     return record
         if url:
             for record in reversed(candidates):
                 if record.status is None and record.host == url:
-                    self.open_request = record
                     return record
         for record in reversed(candidates):
             if record.status is None:
-                self.open_request = record
                 return record
         return None
 
@@ -570,6 +609,7 @@ class RouterEventLog:
                 payload["host"],
                 ts=ts,
                 ts_epoch=ts_epoch,
+                request_id=request_id,
             )
         if kind == "error":
             record = self.add_error(ts, ts_epoch, payload["status"], payload["detail"])

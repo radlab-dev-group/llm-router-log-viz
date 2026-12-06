@@ -373,3 +373,70 @@ def test_a_change_is_remembered_so_a_delta_can_repeat_the_row():
     assert [row.seq for row in log.changed(before)] == [1]
     assert log.changed(log.revision) == []
     assert log.requests[0].revision == before + 1
+
+
+def _backend(request_id, host="http://192.168.100.70:7000"):
+    return (
+        "2026-12-06 05:02:02,316 DEBUG llm_router_api.endpoints.endpoint_i: "
+        "Request model qwen/Qwen4-35B-A3B-Uncensored with config id: "
+        "qwen3.4:35b-a3b-atomicchat-uncensored-70:7000 "
+        f"[llama.cpp: {host}] [request_id={request_id}]"
+    )
+
+
+# ------------------------------------------------------- requests in flight at once
+# The router runs four gunicorn workers, so one request's body is still being
+# logged when another request's reply lands. Three of the 129 requests in
+# ``sample_logs_3`` were split across two records that way: the ``[POST]`` made
+# one, and because a reply for a *different* request closed the open slot in
+# between, the decision had nowhere to go and made a second one -- same id, one
+# record announced and one decided.
+def test_a_reply_for_another_request_does_not_close_the_slot():
+    log = RouterEventLog()
+    log.ingest(_post(REQ_B))
+    log.ingest(_decision(REQ_B, "test"))
+    # REQ_A announces itself, and while its body is being written the router
+    # answers the request that was already in flight.
+    log.ingest(_post(REQ_A))
+    log.ingest(_reply(REQ_B, 200))
+    log.ingest(_decision(REQ_A, "implement"))
+    assert len(log.requests) == 2
+    by_id = {record.request_id: record for record in log.requests}
+    assert by_id[REQ_A].endpoint == "POST v1/responses"
+    assert by_id[REQ_A].mode == "implement"
+    assert by_id[REQ_A].status is None
+    assert by_id[REQ_B].status == 200
+
+
+def test_a_whole_request_survives_an_interleaved_reply():
+    """The announcement, the decision, the backend and the reply are one row."""
+    log = RouterEventLog()
+    log.ingest(_post(REQ_B))
+    log.ingest(_decision(REQ_B, "test"))
+    log.ingest(_post(REQ_A))
+    log.ingest(_reply(REQ_B, 200))
+    log.ingest(_decision(REQ_A, "implement"))
+    log.ingest(_backend(REQ_A))
+    log.ingest(_reply(REQ_A, 200))
+    assert len(log.requests) == 2
+    by_id = {record.request_id: record for record in log.requests}
+    record = by_id[REQ_A]
+    assert record.endpoint == "POST v1/responses"
+    assert record.mode == "implement"
+    assert record.host == "http://192.168.100.70:7000"
+    assert record.status == 200
+    assert by_id[REQ_B].status == 200
+
+
+def test_the_decision_goes_to_the_request_its_id_names():
+    """Not to whatever slot is open: the id is on both lines."""
+    log = RouterEventLog()
+    log.ingest(_post(REQ_A))
+    log.ingest(_post(REQ_B))
+    # Two announcements, one decision each -- and B decided first.
+    log.ingest(_decision(REQ_B, "git_review"))
+    log.ingest(_decision(REQ_A, "implement"))
+    assert len(log.requests) == 2
+    by_id = {record.request_id: record for record in log.requests}
+    assert by_id[REQ_A].mode == "implement"
+    assert by_id[REQ_B].mode == "git_review"

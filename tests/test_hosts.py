@@ -1,5 +1,6 @@
 from llm_router_log_viz.hosts import (
     HostRegistry,
+    occupancy_of,
     parse_backend_line,
     parse_host_line,
     parse_keep_alive_line,
@@ -170,8 +171,23 @@ def test_keep_alive_line_merges_onto_the_monitored_host():
     snap = reg.snapshot()
     assert snap["totals"]["hosts"] == 1, "keep-alive must not create a shadow host"
     host = snap["hosts"][0]
-    assert host["keep_alive"]["busy"] is True
+    assert host["keep_alive"]["occupancy"] == "warm"
+    assert host["keep_alive"]["current_model"] == "qwen/Qwen3.8-27B"
     assert host["probe_count"] == 1
+
+
+def test_occupancy_is_the_verdict_is_host_free_reaches():
+    """The line logs the question; the verdict is ``not current or current == requested``."""
+    assert occupancy_of("", "m/one") == "empty"
+    assert occupancy_of("m/one", "m/one") == "warm", "the balancer reuses this host"
+    assert occupancy_of("m/other", "m/one") == "occupied", "only this one sends it elsewhere"
+    for expected, current in (("empty", ""), ("warm", "m/one"), ("occupied", "m/two")):
+        reg = HostRegistry()
+        reg.ingest(
+            f"{PREFIX} [keep-alive] _is_host_free current_model='{current}' "
+            "requested_model='m/one' host=http://192.168.100.66:7000"
+        )
+        assert reg.snapshot()["hosts"][0]["keep_alive"]["occupancy"] == expected
 
 
 def test_keep_alive_before_first_probe_is_merged_when_probe_arrives():

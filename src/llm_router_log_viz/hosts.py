@@ -17,6 +17,10 @@ grouped by model — for the ``live_monitor`` tab:
 not change the provider state (transient failure). Those probes are counted
 separately and never flip a host.
 
+The ``_is_host_free`` line is not one either — it is the *question* the load
+balancer asks a moment before answering it, so the verdict is recomputed here
+from the two models it prints (:func:`occupancy_of`).
+
 Parsing is tolerant: anything unrecognised yields ``None`` and is ignored.
 """
 from __future__ import annotations
@@ -98,6 +102,23 @@ def normalize_url(url: str) -> str:
 def host_label(url: str) -> str:
     """``http://10.0.0.6:7000`` -> ``10.0.0.6:7000``."""
     return normalize_url(url).split("://", 1)[-1]
+
+
+def occupancy_of(current_model: str, requested_model: str) -> str:
+    """The verdict ``_is_host_free`` reaches, which the log line never prints.
+
+    The strategy logs the question and then returns
+    ``(not current_model) or (current_model == requested_model)``, so a host
+    holding nothing *and* a host already parked on the requested model are both
+    free — the second being the warm case the balancer is looking for. Only a
+    host parked on something else sends it to look elsewhere. Reading the two
+    models as "busy when equal" inverts the verdict, which is what a fleet where
+    every request reuses the same model used to report.
+    """
+    current = (current_model or "").strip()
+    if not current:
+        return "empty"
+    return "warm" if current == (requested_model or "").strip() else "occupied"
 
 
 # --------------------------------------------------------------- line parsing
@@ -611,14 +632,14 @@ class HostRegistry:
             self._by_url[url] = rec.key
         if payload.get("requested_model") and rec.model == "-":
             rec.model = payload["requested_model"]
+        current = payload.get("current_model") or ""
+        requested = payload.get("requested_model") or ""
         rec.keep_alive = {
-            "current_model": payload.get("current_model", ""),
-            "requested_model": payload.get("requested_model", ""),
-            "busy": bool(
-                payload.get("current_model")
-                and payload.get("current_model") == payload.get("requested_model")
-            ),
+            "current_model": current,
+            "requested_model": requested,
+            "occupancy": occupancy_of(current, requested),
             "ts": payload["ts"],
+            "ts_epoch": payload["ts_epoch"],
         }
         self._record_time(rec, payload["ts"], payload["ts_epoch"])
         return {"kind": "keep_alive", "host": rec.to_dict()}

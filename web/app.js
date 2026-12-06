@@ -159,6 +159,21 @@
     return seconds == null ? "—" : `${Number(seconds).toFixed(1)}s`;
   }
 
+  // The keep-alive line is the question the balancer asks a moment before
+  // answering it, so the card names the verdict, not the two models: an empty
+  // host and a host already parked on the requested model are both free.
+  const OCCUPANCY = {
+    empty: ["wolny", "host nie trzyma żadnego modelu — _is_host_free zwraca free"],
+    warm: ["ciepły", "host już trzyma żądany model — _is_host_free zwraca free, LB od razu go wykorzysta"],
+    occupied: ["zajęty", "host trzyma inny model — _is_host_free zwraca busy, LB musi szukać dalej"],
+  };
+
+  function occupancyOf(host) {
+    const ka = host && host.keep_alive;
+    if (!ka || !ka.occupancy) return null;
+    return OCCUPANCY[ka.occupancy] || [ka.occupancy, `${ka.current_model || "-"} → ${ka.requested_model || "-"}`];
+  }
+
   // ------------------------------------------------------------------ layout
   // Extra (unknown) modes are appended in arrival order and never re-sorted,
   // so placing a new mode cannot re-flow the nodes that are already placed.
@@ -1036,7 +1051,7 @@
       const incNote = openInc
         ? `<span class="host-reason err">awaria od ${esc(shortTs(openInc.started_ts))} — ${esc(fmtDuration(openInc.duration_ms))}</span>`
         : (h.last_reason && h.last_reason !== "-" ? `<span class="host-reason ${status === "down" ? "err" : ""}">${esc(h.last_reason)}</span>` : "");
-      const busy = h.keep_alive ? (h.keep_alive.busy ? "busy" : "free") : null;
+      const occ = occupancyOf(h);
       return `
         <article class="host-card st-${status} ${selectedHostKey === h.key ? "selected" : ""}" data-host-key="${esc(h.key)}" title="${esc(title)}">
           <div class="host-card-head">
@@ -1051,7 +1066,7 @@
             <span><span class="k">ok</span> ${h.ok_count} · <span class="k">fail</span> ${h.failed_count} · <span class="k">unch</span> ${h.unchanged_count}</span>
             ${h.unavailable_count ? `<span><span class="k">warn</span> ${h.unavailable_count}</span>` : ""}
           </div>
-          ${busy ? `<div class="host-meta-row"><span><span class="k">keep-alive</span> <b>${esc(busy)}</b></span></div>` : ""}
+          ${occ ? `<div class="host-meta-row" title="${esc(occ[1])}"><span><span class="k">keep-alive</span> <b>${esc(occ[0])}</b></span></div>` : ""}
           ${incNote}
         </article>
       `;
@@ -1091,6 +1106,7 @@
       return;
     }
     const incidents = (detail && detail.incidents) || host.incidents || [];
+    const occ = occupancyOf(host);
     // The full probe list comes from GET /api/hosts; the compact view has none.
     const probes = (detail && detail.probes) || null;
     const incRows = incidents.length
@@ -1123,7 +1139,7 @@
       <div class="kv-row"><span class="k">cadencja</span><span>${fmtInterval(host.probe_interval_s)}</span></div>
       <div class="kv-row"><span class="k">first seen</span><span>${esc(shortTs(host.first_seen_ts))}</span></div>
       <div class="kv-row"><span class="k">last seen</span><span>${esc(shortTs(host.last_seen_ts))}</span></div>
-      ${host.keep_alive ? `<div class="kv-row"><span class="k">keep-alive</span><span>${host.keep_alive.busy ? "busy" : "free"} — ${esc(host.keep_alive.requested_model || "")}</span></div>` : ""}
+      ${occ ? `<div class="kv-row" title="${esc(occ[1])}"><span class="k">keep-alive</span><span>${esc(occ[0])} — ${esc(host.keep_alive.requested_model || "")}</span></div>` : ""}
       <div class="section"><h3>awarie (${incidents.length})</h3>${incRows}</div>
       <div class="section"><h3>ostatnie próbki</h3>${probeRows}</div>
     `;

@@ -875,6 +875,51 @@
       return `<i class="ctx-bar ${modeClass(step.mode)}${ms >= ROUTER_SLOW_MS ? " slow" : ""}"`
         + ` style="height:${height}%" data-step="${step.seq}" title="${esc(title)}"></i>`;
     }).join("");
+    // Where the wall clock went. A step is one request, so the distance between
+    // two of them is a whole turn -- the agent reading the reply, running the
+    // tools it asked for, writing the next prompt -- and the router's number
+    // covers only the slice *inside* one of them. So each column is one request
+    // and its two halves: a bright foot for the router, the faded body above it
+    // for the agent, and the sum of the columns is the session.
+    const time = charts.time || {};
+    const timePoints = time.points || [];
+    const timePeak = timePoints.reduce(
+      (peak, point) => Math.max(peak, (point.router_ms || 0) + (point.agent_ms || 0)), 0);
+    const timeCols = timePoints.map((point) => {
+      const routerMs = point.router_ms || 0;
+      const agentMs = point.agent_ms || 0;
+      const total = routerMs + agentMs;
+      const height = timePeak > 0 ? Math.max(2, Math.round((100 * total) / timePeak)) : 2;
+      const foot = total > 0 ? Math.round((100 * routerMs) / total) : 0;
+      const title = `#${point.seq} ${point.short_ts} · ${fmtDuration(total)} od requesta`
+        + (point.router_ms == null ? " · brak reply w logu" : ` · ${fmtMs(routerMs)} routera`)
+        + ` · ${point.agent_ms == null ? "ostatni request w sesji" : `${fmtDuration(point.agent_ms)} agenta`}`
+        + ` · ${point.mode || "brak decyzji"}`;
+      return `<i class="cx-time-col" data-step="${point.seq}" title="${esc(title)}">`
+        + `<b class="cx-time-ag" style="height:${((height * (100 - foot)) / 100).toFixed(1)}%"></b>`
+        // A request the router never answered has no slice, so it gets no foot
+        // rather than a foot of zero: the CSS keeps a real one visible, because
+        // next to a two minute turn a three second request is a hairline.
+        + (routerMs > 0
+          ? `<b class="cx-time-rt" style="height:${((height * foot) / 100).toFixed(1)}%"></b>`
+          : "")
+        + `</i>`;
+    }).join("");
+    const timeLegend = [
+      "jasna stopka = czas routera (od wyboru hosta do reply)",
+      "wyblakły słupek = praca agenta po requestcie",
+    ];
+    if (time.median_ms != null) timeLegend.push(`mediana przerwy ${fmtDuration(time.median_ms)}`);
+    if (time.longest) {
+      timeLegend.push(`najdłuższa ${fmtDuration(time.longest.agent_ms)} po #${time.longest.seq}`);
+    }
+    if (time.unmeasured) {
+      // A request the log never answered has no duration, so its slice is
+      // missing: the router's share is a lower bound and the agent's an upper.
+      timeLegend.push(
+        `${time.unmeasured} z ${timePoints.length} bez reply w logu — czas routera jest dolną granicą`);
+    }
+    timeLegend.push("klik = skok do requesta");
     const row = detail.session || {};
     els.charts.innerHTML = `
       <div class="cx-chart cx-chart-wide">
@@ -882,6 +927,16 @@
           charts.context_stride > 1 ? ` · co ${charts.context_stride}. request` : ""}</div>
         <div class="cx-ctx">${bars}</div>
         <div class="cx-ctx-legend muted">wysokość = liczba itemów w requestcie · klik = skok do requesta · jasny słupek = compaction</div>
+      </div>
+      <div class="cx-chart cx-chart-wide">
+        <div class="section-label">GDIE POSZEDŁ CZAS${
+          time.span_ms != null
+            ? ` · ${fmtDuration(time.span_ms)} razem · router ${fmtMs(time.router_ms)}`
+              + (time.router_pct != null ? ` (${time.router_pct}%)` : "") : ""}</div>
+        <div class="cx-ctx cx-time">${
+          timeCols || '<div class="cx-ctx-legend muted">sesja z jednym requestem — nie ma odległości między requestami</div>'
+        }</div>
+        <div class="cx-ctx-legend muted">${timeLegend.join(" · ")}</div>
       </div>
       <div class="cx-chart cx-chart-wide">
         <div class="section-label">CZAS PO STRONIE ROUTERA${
@@ -1231,7 +1286,7 @@
 
   if (els.charts) {
     els.charts.addEventListener("click", (event) => {
-      const bar = event.target.closest(".ctx-bar");
+      const bar = event.target.closest(".ctx-bar, .cx-time-col");
       if (bar) jumpToStep(parseInt(bar.dataset.step, 10));
     });
   }

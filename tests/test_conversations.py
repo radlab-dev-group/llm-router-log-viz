@@ -859,3 +859,99 @@ def test_read_block_at_is_not_stopped_by_the_line_number_it_is_given(tmp_path):
     assert found is not None
     assert found["line"] == opener
     assert len(json.loads(found["text"])["input"]) == 3
+
+
+# ------------------------------------------------------------ where time went
+REQ_C = "cccccccccccccccccccccccccccccccc"
+REQ_D = "dddddddddddddddddddddddddddddddd"
+
+
+def time_split_log():
+    """Four requests at known moments, tagged the way the router tags a body.
+
+    The distance between two of them is a whole turn -- the agent reading the
+    reply, running the tools, writing the next prompt -- and the router's number
+    is the slice inside one of them. Two of the four have no reply in the log,
+    so no duration for them and a router share that is a lower bound.
+    """
+    lines: list = []
+    for request_id, body, ts in ((REQ_A, payload(BASE_ITEMS), TS1),
+                                 (REQ_B, payload(CHAIN), TS2),
+                                 (REQ_C, payload(DEEPER), TS3),
+                                 (REQ_D, payload(COMPACTED), TS4)):
+        body_lines = block(lines, body, ts)
+        lines += body_lines[:-1]
+        lines.append(f"{body_lines[-1]} [request_id={request_id}]")
+    return "\n".join(lines) + "\n"
+
+
+TIME_OUTCOMES = {
+    REQ_A: {"duration_ms": 1200, "host": "192.168.100.70:7001", "status": 200},
+    REQ_B: {"duration_ms": 800, "host": "192.168.100.69:7000", "status": 200},
+}
+
+
+def _time_split(tmp_path):
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate(time_split_log().splitlines(), 1):
+        index.ingest_line(line, line_no=number)
+    return index.conversation("t-1", outcomes=TIME_OUTCOMES)["charts"]["time"]
+
+
+def test_the_time_of_a_session_is_split_between_the_router_and_the_agent(tmp_path):
+    """TS1..TS4 are 4.1 s, 5.1 s and 6.1 s apart; two requests took 1.2 s and 0.8 s."""
+    time = _time_split(tmp_path)
+    assert time["span_ms"] == 15300.0
+    assert time["router_ms"] == 2000.0
+    assert time["agent_ms"] == 13300.0
+    assert time["router_pct"] == 13.1
+    assert time["answered"] == 2 and time["unmeasured"] == 2
+    points = time["points"]
+    assert [point["seq"] for point in points] == [1, 2, 3, 4]
+    # The gap to the next request, less the router's slice of this one.
+    assert [point["agent_ms"] for point in points] == [2900.0, 4300.0, 6100.0, None]
+    assert [point["router_ms"] for point in points] == [1200.0, 800.0, None, None]
+    # The last request is followed by nothing the log can see.
+    assert points[-1]["agent_ms"] is None
+
+
+def test_the_longest_gap_says_which_request_the_agent_worked_after(tmp_path):
+    time = _time_split(tmp_path)
+    longest = time["longest"]
+    assert longest["seq"] == 3
+    assert longest["agent_ms"] == 6100.0
+    assert longest["short_ts"] == TS3.split(" ")[-1][:12]
+    assert time["median_ms"] == 4300.0
+
+
+def test_a_session_with_no_reply_at_all_still_reports_its_span(tmp_path):
+    """No ``[POST]`` line, no reply: the whole span is the agent's, by absence."""
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate(time_split_log().splitlines(), 1):
+        index.ingest_line(line, line_no=number)
+    time = index.conversation("t-1")["charts"]["time"]
+    assert time["span_ms"] == 15300.0
+    assert time["router_ms"] == 0.0
+    assert time["agent_ms"] == 15300.0
+    assert time["router_pct"] == 0.0
+    assert time["answered"] == 0 and time["unmeasured"] == 4
+    # Every gap is charged to the agent, because nothing was measured inside it.
+    assert [point["agent_ms"] for point in time["points"]] == [4100.0, 5100.0, 6100.0, None]
+
+
+def test_two_requests_at_the_same_moment_do_not_give_the_agent_negative_time(tmp_path):
+    """The router writes a body when it receives a request and answers when it
+    dispatches it, so two can be in flight and their bodies can share a second."""
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    first = block([], payload(BASE_ITEMS), TS1)
+    second = block([], payload(CHAIN), TS1)
+    lines = first + second
+    for number, line in enumerate(lines, 1):
+        index.ingest_line(line, line_no=number)
+    steps = index.conversation("t-1")["steps"]
+    assert len(steps) == 2
+    time = index.conversation("t-1", outcomes={steps[0]["request_id"]: {"duration_ms": 9000}})[
+        "charts"
+    ]["time"]
+    assert time["points"][0]["agent_ms"] == 0.0
+    assert time["points"][1]["agent_ms"] is None

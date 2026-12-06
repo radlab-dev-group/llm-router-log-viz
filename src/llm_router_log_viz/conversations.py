@@ -1328,7 +1328,9 @@ class ConversationIndex:
         entries.sort(key=lambda entry: entry.get("step") or 0)
         return entries
 
-    def _charts(self, session: Dict, steps: List[Dict]) -> Dict:
+    def _charts(
+        self, session: Dict, steps: List[Dict], outcomes: Optional[Dict[str, Dict]] = None
+    ) -> Dict:
         stride = max(1, -(-len(steps) // MAX_CONTEXT_POINTS))
         context = [
             {
@@ -1369,6 +1371,73 @@ class ConversationIndex:
             "modes": bars(session["mode_counts"], "mode"),
             "memory": bars(reported, "memory"),
             "effort": bars(session["effort_counts"], "effort"),
+            "time": self._time_split(steps, outcomes or {}),
+        }
+
+    def _time_split(self, steps: List[Dict], outcomes: Dict[str, Dict]) -> Dict:
+        """Where the wall-clock time of a session went: the router, or the agent.
+
+        A step is one request the CLI sent, so the distance between two of them is a
+        whole turn -- reading the reply, running the tools it asked for, writing the
+        next prompt. The router's own number covers only the slice *inside* one of
+        them, from the load balancer picking a host to the reply, so what is left of
+        the distance belongs to the agent.
+
+        Two things keep the split honest. A request the log never answered carries no
+        duration, so its slice is missing and the agent's share is an upper bound;
+        and two requests may overlap, which makes a gap negative, so it is clamped to
+        zero instead of being subtracted from the request after it.
+        """
+        points: List[Dict[str, Any]] = []
+        router_ms = 0.0
+        answered = 0
+        for index, step in enumerate(steps):
+            key = step.get("request_id") or (step.get("decision") or {}).get("request_id") or ""
+            duration = ((outcomes or {}).get(key) or {}).get("duration_ms")
+            duration = float(duration) if isinstance(duration, (int, float)) else None
+            if duration is not None:
+                router_ms += duration
+                answered += 1
+            agent_ms: Optional[float] = None
+            if index + 1 < len(steps):
+                here = step.get("epoch")
+                there = steps[index + 1].get("epoch")
+                if here is not None and there is not None:
+                    agent_ms = max(0.0, (there - here) * 1000.0 - (duration or 0.0))
+            points.append(
+                {
+                    "seq": step["seq"],
+                    "ts": step["ts"],
+                    "short_ts": (step["ts"] or "").split(" ")[-1][:12],
+                    "mode": (step["decision"] or {}).get("mode"),
+                    "router_ms": duration,
+                    "agent_ms": None if agent_ms is None else round(agent_ms, 1),
+                }
+            )
+
+        first = steps[0].get("epoch") if steps else None
+        last = steps[-1].get("epoch") if steps else None
+        span_ms = (
+            round((last - first) * 1000.0, 1)
+            if first is not None and last is not None
+            else None
+        )
+        gaps = sorted(point["agent_ms"] for point in points if point["agent_ms"] is not None)
+        return {
+            "points": points,
+            "span_ms": span_ms,
+            "router_ms": round(router_ms, 1),
+            "agent_ms": round(max(0.0, span_ms - router_ms), 1) if span_ms is not None else None,
+            "router_pct": round(100.0 * router_ms / span_ms, 1) if span_ms else None,
+            "answered": answered,
+            # Requests whose reply the log never wrote, so no duration for them.
+            "unmeasured": len(steps) - answered,
+            "median_ms": gaps[len(gaps) // 2] if gaps else None,
+            "longest": max(
+                (point for point in points if point["agent_ms"] is not None),
+                key=lambda point: point["agent_ms"],
+                default=None,
+            ),
         }
 
     def _compact_session(self, session: Dict, steps: List[Dict]) -> Dict:
@@ -1523,7 +1592,7 @@ class ConversationIndex:
                     {**run, "start_ts": run["start_ts"], "end_ts": run["end_ts"]} for run in runs
                 ],
                 "entries": self._entries(session, steps),
-                "charts": self._charts(session, steps),
+                "charts": self._charts(session, steps, outcomes),
                 "totals": dict(self.totals),
                 "scanning": dict(self.scanning) if self.scanning else None,
             }

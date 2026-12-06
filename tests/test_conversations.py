@@ -492,6 +492,71 @@ def test_turn_metadata_is_read_out_of_client_metadata():
     assert step["turn_start_epoch"] == 1796510467.259
 
 
+def test_the_request_says_how_much_thinking_it_asked_for():
+    """``reasoning.effort`` on the request, counted per session."""
+    index = ConversationIndex()
+    hard = payload(BASE_ITEMS, reasoning={"effort": "xhigh", "summary": "auto"})
+    soft = payload(BASE_ITEMS + [PROMPT], reasoning={"effort": "high", "summary": "auto"})
+    index.add_payload("a.log", 10, TS1, hard, offset=0)
+    index.add_payload("a.log", 20, TS2, soft, offset=0)
+
+    detail = index.conversation("t-1")
+    assert [step["effort"] for step in detail["steps"]] == ["xhigh", "high"]
+    assert detail["charts"]["effort"] == [
+        {"effort": "xhigh", "count": 1, "pct": 50.0},
+        {"effort": "high", "count": 1, "pct": 50.0},
+    ]
+
+
+def test_the_turn_metadata_answers_when_the_request_does_not():
+    """The CLI says the effort twice; a request without one still gets one."""
+    index = ConversationIndex()
+    body = payload(BASE_ITEMS, client_metadata={
+        "thread_id": "t-1",
+        "x-codex-turn-metadata": turn_metadata(reasoning_effort="xhigh"),
+    })
+    step = index.add_payload("a.log", 10, TS1, body, offset=0)
+    assert step["effort"] == "xhigh"
+    # Measured: the compaction call is the one request whose two answers differ.
+    plain = payload(BASE_ITEMS, reasoning={"effort": "xhigh"})
+    plain["client_metadata"] = {"thread_id": "t-1",
+                                "x-codex-turn-metadata": turn_metadata()}
+    assert index.add_payload("a.log", 20, TS2, plain, offset=0)["effort"] == "xhigh"
+    assert index.add_payload("a.log", 30, TS3, payload(BASE_ITEMS), offset=0)["effort"] == ""
+
+
+def test_a_tool_declaration_without_a_name_is_named_by_its_type():
+    """The web-search tool arrives as ``{"type": "web_search", ...}``."""
+    index = ConversationIndex()
+    body = payload(BASE_ITEMS, tools=[
+        {"type": "function", "name": "exec_command"},
+        {"type": "web_search", "external_web_access": True},
+    ])
+    step = index.add_payload("a.log", 10, TS1, body, offset=0)
+    assert step["tools"] == ["exec_command", "web_search"]
+
+
+def test_a_compaction_request_names_why_the_history_was_rewritten():
+    index = ConversationIndex()
+    turn = turn_metadata(
+        request_kind="compaction",
+        compaction={"trigger": "auto", "reason": "context_limit",
+                    "implementation": "responses", "phase": "mid_turn",
+                    "strategy": "memento"},
+    )
+    body = payload(BASE_ITEMS, client_metadata={
+        "thread_id": "t-1", "x-codex-turn-metadata": turn,
+    })
+    step = index.add_payload("a.log", 10, TS1, body, offset=0)
+    assert step["compaction"] == {
+        "trigger": "auto", "reason": "context_limit", "implementation": "responses",
+        "phase": "mid_turn", "strategy": "memento",
+    }
+    assert index.conversation("t-1")["steps"][0]["compaction"]["strategy"] == "memento"
+    # Every other request carries nothing to explain.
+    assert index.add_payload("a.log", 20, TS2, payload(BASE_ITEMS), offset=0)["compaction"] is None
+
+
 def test_a_projectless_turn_names_no_workspace_but_says_why():
     index = ConversationIndex()
     body = payload(BASE_ITEMS, client_metadata={

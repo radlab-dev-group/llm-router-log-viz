@@ -389,6 +389,20 @@ def _workspace(workspaces: Any) -> Tuple[str, Dict]:
     return path, (facts if isinstance(facts, dict) else {})
 
 
+def _effort(payload: Dict, turn: Dict) -> str:
+    """How much thinking the request asked the model for.
+
+    The CLI says it twice -- as ``reasoning.effort`` on the request itself and
+    as ``reasoning_effort`` in the turn metadata it hides in the headers. On
+    the measured log the two agree on 113 of 114 requests; the one that
+    disagrees is the compaction call, which carries a turn effort of none and
+    is sent with ``xhigh`` anyway, so the request wins.
+    """
+    reasoning = payload.get("reasoning")
+    effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+    return str(effort or turn.get("reasoning_effort") or "")
+
+
 # ---------------------------------------------------------------------- index
 class ConversationIndex:
     """Sessions, runs and items recovered from Codex request bodies."""
@@ -579,11 +593,18 @@ class ConversationIndex:
                 ],
                 "n_items": len(items),
                 "n_tools": len(payload.get("tools") or []),
+                # A tool declaration need not carry a name: the web-search tool
+                # arrives as ``{"type": "web_search", "external_web_access": true}``.
                 "tools": [
-                    str(tool.get("name") or "?")
+                    str(tool.get("name") or tool.get("type") or "?")
                     for tool in (payload.get("tools") or [])
                     if isinstance(tool, dict)
                 ][:24],
+                # What the request asked the model for, next to what it did.
+                "effort": _effort(payload, turn),
+                # Why the CLI rewrote its own history, when it did.
+                "compaction": turn.get("compaction")
+                if isinstance(turn.get("compaction"), dict) else None,
                 "has_text": bool(payload.get("text")),
                 "instructions_chars": len(payload.get("instructions") or ""),
                 "instructions_hash": _hash(payload.get("instructions")),
@@ -611,6 +632,8 @@ class ConversationIndex:
                 session["request_kinds"][step["request_kind"]] += 1
             if step["workspace_kind"]:
                 session["workspace_kinds"][step["workspace_kind"]] += 1
+            if step["effort"]:
+                session["effort_counts"][step["effort"]] += 1
             if step["repo"]:
                 repo = session["repos"].setdefault(step["repo"], {
                     "path": step["repo"],
@@ -799,6 +822,8 @@ class ConversationIndex:
                 "category_counts": Counter(),
                 "exit_counts": Counter(),
                 "model_counts": Counter(),
+                # How much thinking the CLI asked for, request by request.
+                "effort_counts": Counter(),
                 # What the routing memory answered, and how often it refused to
                 # write what a turn had taught it.
                 "memory_counts": Counter(),
@@ -1087,6 +1112,8 @@ class ConversationIndex:
             "instructions_chars": step["instructions_chars"],
             "instructions_hash": step["instructions_hash"],
             "reasoning": step["reasoning"],
+            "effort": step.get("effort") or "",
+            "compaction": step.get("compaction"),
             "tool_calls": step["tool_calls"],
             "categories": step["category_counts"],
             "exits": step["exit_counts"],
@@ -1214,6 +1241,7 @@ class ConversationIndex:
             "exits": bars(session["exit_counts"], "code"),
             "modes": bars(session["mode_counts"], "mode"),
             "memory": bars(reported, "memory"),
+            "effort": bars(session["effort_counts"], "effort"),
         }
 
     def _compact_session(self, session: Dict, steps: List[Dict]) -> Dict:

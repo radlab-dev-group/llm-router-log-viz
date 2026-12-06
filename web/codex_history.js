@@ -747,6 +747,9 @@
     if (step.memory_skip) chips.push(chip("pamięć niezapisana", "warn"));
     // What the CLI said about the request, next to what the router decided.
     if (step.window != null) chips.push(chip(`okno ${step.window}`, "muted"));
+    // The effort the request was sent with: a session that moves from `high`
+    // to `xhigh` is a session where the turns got harder.
+    if (step.effort) chips.push(chip(`effort ${step.effort}`, "muted"));
     if (workspaceLabel(step)) chips.push(chip(workspaceLabel(step), "muted"));
     if (step.request_kind && step.request_kind !== "turn") {
       chips.push(chip(step.request_kind, "warn"));
@@ -857,6 +860,11 @@
         ${memoryNote(row)}
       </div>
       <div class="cx-chart">
+        <div class="section-label">NAKŁAD MYŚLENIA</div>
+        ${barList(charts.effort, "effort")}
+        <div class="cx-ctx-legend muted">reasoning.effort, z którym CLI wysłało request</div>
+      </div>
+      <div class="cx-chart">
         <div class="section-label">NARZĘDZIA</div>
         ${barList(charts.tools, "name")}
       </div>
@@ -906,6 +914,13 @@
       ["zapisano w logu", esc(step.recorded_mode || "-") + (step.recorded_source ? ` (${esc(step.recorded_source)})` : "")],
       ["model requestu", esc(step.model)],
       ["itemy / delta", `${step.n_items} / +${step.delta}`],
+      ...(step.effort ? [["effort", esc(step.effort)]] : []),
+      // The CLI rewrites its own history when the window fills up; this says
+      // why, and which strategy it reached for.
+      ...(step.compaction ? [[
+        "skompaktowanie",
+        esc(Object.entries(step.compaction).map(([key, value]) => `${key}=${value}`).join(" · ")),
+      ]] : []),
       ["narzędzia w requestcie", esc((step.tools || []).join(", "))],
       ["instrukcje", `${step.instructions_chars} znaków · ${esc(step.instructions_hash || "-")}`],
       ["źródło", `<span class="mono">${esc(step.source_name)}:${step.line}</span>`],

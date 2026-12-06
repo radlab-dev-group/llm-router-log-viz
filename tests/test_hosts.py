@@ -5,6 +5,7 @@ from llm_router_log_viz.hosts import (
     parse_host_line,
     parse_keep_alive_line,
     parse_monitored_models_line,
+    parse_pool_line,
     parse_status_probe_line,
     parse_unavailable_line,
 )
@@ -300,3 +301,73 @@ def test_dashboard_state_tracks_hosts_from_one_ingestion_path():
     assert len(hosts) == 1
     assert hosts[0]["engine"] == "llama.cpp"
     assert hosts[0]["status"] == "up"
+
+
+# ------------------------------------------------------- connection pool churn
+POOL = "2026-12-06 00:13:47,732 DEBUG urllib3.connectionpool:"
+
+
+def test_pool_line_shapes():
+    reset = parse_pool_line(f"{POOL} Resetting dropped connection: 192.168.100.70")
+    assert reset["kind"] == "pool_reset"
+    assert reset["host"] == "192.168.100.70"
+    assert reset["port"] == "", "urllib3 prints the address only"
+
+    opened = parse_pool_line(f"{POOL} Starting new HTTP connection (2): 192.168.100.70:7001")
+    assert opened["kind"] == "pool_open"
+    assert (opened["host"], opened["port"], opened["attempt"]) == ("192.168.100.70", "7001", 2)
+
+    called = parse_pool_line(
+        f'{POOL} http://192.168.100.70:7001 "POST /v1/responses HTTP/1.1" 200 None'
+    )
+    assert called["kind"] == "pool_call"
+    assert (called["host"], called["port"]) == ("192.168.100.70", "7001")
+    assert (called["method"], called["path"], called["status"]) == ("POST", "/v1/responses", 200)
+
+
+def test_pool_reset_is_charged_to_the_host_its_call_names():
+    """Three hosts share one address, so the reset waits for the call that follows."""
+    reg = HostRegistry()
+    for port in (7000, 7001, 7002):
+        reg.ingest(
+            f"2026-12-06 00:13:40,000 DEBUG facade: [provider-monitor.status] cfg-70:{port} "
+            f"[http://192.168.100.70:{port}/] model=m status=true reason=ok"
+        )
+    reg.ingest(f"{POOL} Resetting dropped connection: 192.168.100.70")
+    reg.ingest(f"{POOL} http://192.168.100.70:7001 \"POST /v1/responses HTTP/1.1\" 200 None")
+    snap = reg.snapshot()
+    by_label = {h["label"]: h for h in snap["hosts"]}
+    assert by_label["192.168.100.70:7001"]["conn_resets"] == 1
+    assert by_label["192.168.100.70:7000"]["conn_resets"] == 0, "not every host on the address"
+    assert by_label["192.168.100.70:7002"]["conn_resets"] == 0
+    assert snap["totals"]["connection_resets"] == 1
+    assert snap["totals"]["connection_unattributed"] == 0
+
+
+def test_pool_open_counts_and_a_late_host_still_claims_a_pending_reset():
+    reg = HostRegistry()
+    reg.ingest(f"{POOL} Starting new HTTP connection (1): 192.168.100.66:7000")
+    reg.ingest(f"{POOL} Resetting dropped connection: 192.168.100.66")
+    snap = reg.snapshot()
+    assert snap["hosts"] == [], "a pool line does not invent a host"
+    assert snap["totals"]["connection_opens"] == 1, "the fleet saw it; no host could claim it"
+    assert snap["totals"]["connection_unattributed"] == 1
+
+    reg.ingest(
+        "2026-12-06 00:13:40,000 DEBUG facade: [provider-monitor.status] cfg-66:7000 "
+        "[http://192.168.100.66:7000/] model=m status=true reason=ok"
+    )
+    host = reg.snapshot()["hosts"][0]
+    assert host["conn_resets"] == 1, "the probe settles what arrived first"
+    assert host["conn_opens"] == 0, "only resets are held back for a host that turns up later"
+    assert reg.snapshot()["totals"]["connection_unattributed"] == 0
+
+
+def test_pool_lines_do_not_invent_hosts_or_probes():
+    reg = HostRegistry()
+    reg.ingest(f"{POOL} Resetting dropped connection: 192.168.100.99")
+    reg.ingest(f'{POOL} http://192.168.100.99:7000 "GET / HTTP/1.1" 200 1508')
+    snap = reg.snapshot()
+    assert snap["totals"]["hosts"] == 0
+    assert snap["totals"]["probes"] == 0
+    assert snap["totals"]["connection_unattributed"] == 1

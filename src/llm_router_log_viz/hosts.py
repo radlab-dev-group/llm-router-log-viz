@@ -12,6 +12,9 @@ grouped by model — for the ``live_monitor`` tab:
     [provider-monitor] provider unavailable model=<model> id=<config_id> probe_url=<url> reason=unreachable (ConnectionError)
     [provider-monitor] keys to check: ['monitor:providers:qwen/Qwen3.8-27B', ...]
     [keep-alive] _is_host_free current_model='<m>' requested_model='<m>' host=<http://host:port>
+    Resetting dropped connection: <ip>
+    Starting new HTTP connection (n): <ip>:<port>
+    http://<ip>:<port> "<METHOD> <path> HTTP/1.1" <status> <bytes>
 
 ``status=unchanged`` is *not* a verdict: the probe failed but the router did
 not change the provider state (transient failure). Those probes are counted
@@ -21,6 +24,10 @@ The ``_is_host_free`` line is not one either — it is the *question* the load
 balancer asks a moment before answering it, so the verdict is recomputed here
 from the two models it prints (:func:`occupancy_of`).
 
+The last three shapes are urllib3's connection pool, which says how much of the
+fleet's traffic rides a connection that survived: a dropped connection is reset
+before the call that replaces it names the port, so the two are read together.
+
 Parsing is tolerant: anything unrecognised yields ``None`` and is ignored.
 """
 from __future__ import annotations
@@ -29,7 +36,7 @@ import re
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .parser import extract_timestamp
 
@@ -41,6 +48,9 @@ KEEP_ALIVE_MARKER = "[keep-alive]"
 # keep the SSE payload cheap.
 MAX_PROBES_PER_HOST = 80
 MAX_INCIDENTS_PER_HOST = 20
+# Dropped connections wait for the call that replaces them to name their port,
+# so the queue only has to be deeper than one interleaved burst of resets.
+MAX_PENDING_RESETS = 32
 # A host that has not been probed for this long (measured on the *log* clock,
 # so old logs replay faithfully) is reported as stale instead of up/down.
 STALE_AFTER_S = 120.0
@@ -57,6 +67,15 @@ _KEEP_ALIVE_RE = re.compile(
     r"requested_model='(?P<requested>[^']*)'\s+host=(?P<host>\S+)"
 )
 _KEYS_RE = re.compile(r"keys to check:\s*\[(?P<keys>[^\]]*)\]")
+_POOL_RESET_RE = re.compile(r"Resetting dropped connection:\s*(?P<host>\S+)")
+_POOL_OPEN_RE = re.compile(
+    r"Starting new HTTP connection(?:\s*\((?P<attempt>\d+)\))?:\s*"
+    r"(?P<host>[^\s:]+)(?::(?P<port>\d+))?"
+)
+_POOL_CALL_RE = re.compile(
+    r"(?P<scheme>https?)://(?P<host>[^\s:/]+)(?::(?P<port>\d+))?\s+"
+    r'"(?P<method>[A-Z]+)\s+(?P<path>\S+)\s+HTTP/[^"]*"\s+(?P<status>\d{3})'
+)
 # The load balancer names the backend it picked (and its engine), which the
 # monitor lines never do: keeps the host inventory complete.
 _BACKEND_RE = re.compile(
@@ -102,6 +121,13 @@ def normalize_url(url: str) -> str:
 def host_label(url: str) -> str:
     """``http://10.0.0.6:7000`` -> ``10.0.0.6:7000``."""
     return normalize_url(url).split("://", 1)[-1]
+
+
+def _split_endpoint(url: str) -> Tuple[str, str]:
+    """``http://10.0.0.6:7000`` -> ``("10.0.0.6", "7000")``; no port -> ``""``."""
+    host = (url or "").split("://", 1)[-1]
+    ip, sep, port = host.rpartition(":")
+    return (ip, port) if sep else (host, "")
 
 
 def occupancy_of(current_model: str, requested_model: str) -> str:
@@ -242,6 +268,41 @@ def parse_backend_line(line: str, line_no: int = 0) -> Optional[Dict]:
     }
 
 
+def parse_pool_line(line: str, line_no: int = 0) -> Optional[Dict]:
+    """Parse urllib3's connection-pool bookkeeping around one call.
+
+    Three shapes, in the order they appear: the pool hands out a connection it
+    has already lost (``Resetting dropped connection: <ip>`` — no port), it
+    opens a fresh TCP connection when it has nothing left to hand out
+    (``Starting new HTTP connection (2): <ip>:<port>``), and the call itself is
+    logged with its URL. Only the first carries no port, so the port of a
+    dropped connection is read from the call that replaces it.
+    """
+    kind = "pool_reset"
+    match = _POOL_RESET_RE.search(line)
+    if match is None:
+        kind, match = "pool_open", _POOL_OPEN_RE.search(line)
+    if match is None:
+        kind, match = "pool_call", _POOL_CALL_RE.search(line)
+    if match is None:
+        return None
+    groups = match.groupdict()
+    ts = extract_timestamp(line)
+    return {
+        "kind": kind,
+        "host": groups.get("host") or "",
+        "port": groups.get("port") or "",
+        "attempt": int(groups["attempt"]) if groups.get("attempt") else None,
+        "method": groups.get("method") or "",
+        "path": groups.get("path") or "",
+        "status": int(groups["status"]) if groups.get("status") else None,
+        "ts": ts,
+        "ts_epoch": parse_ts_epoch(ts),
+        "raw": line.rstrip("\n"),
+        "line_no": line_no,
+    }
+
+
 def parse_host_line(line: str, line_no: int = 0) -> Optional[Dict]:
     """Classify one line as host evidence, or ``None``."""
     for parse in (
@@ -250,6 +311,7 @@ def parse_host_line(line: str, line_no: int = 0) -> Optional[Dict]:
         parse_monitored_models_line,
         parse_keep_alive_line,
         parse_backend_line,
+        parse_pool_line,
     ):
         payload = parse(line, line_no=line_no)
         if payload is not None:
@@ -298,6 +360,12 @@ class HostRecord:
     healthy_streak: int = 0
     unhealthy_streak: int = 0
     incident_count: int = 0
+    #: urllib3 connection pool: how often a connection to this host was found
+    #: dead and had to be replaced, and how often a fresh one was opened.
+    conn_resets: int = 0
+    conn_opens: int = 0
+    conn_last_ts: str = ""
+    conn_last_epoch: Optional[float] = None
     incidents: List[Dict] = field(default_factory=list)
     probes: deque = field(default_factory=lambda: deque(maxlen=MAX_PROBES_PER_HOST))
     keep_alive: Optional[Dict] = None
@@ -364,6 +432,9 @@ class HostRecord:
             "open_incident": dict(incident) if incident else None,
             "keep_alive": self.keep_alive,
             "seen_in_traffic": self.seen_in_traffic,
+            "conn_resets": self.conn_resets,
+            "conn_opens": self.conn_opens,
+            "conn_last_ts": self.conn_last_ts,
             "incidents": [dict(i) for i in self.incidents],
             "history": self.history(),
         }
@@ -390,6 +461,12 @@ class HostRegistry:
         self.hosts: Dict[str, HostRecord] = {}
         self.order: List[str] = []
         self._by_url: Dict[str, str] = {}
+        # urllib3 names a dropped connection by address only, and several hosts
+        # can share one address, so resets wait for the call that follows.
+        self._by_ip: Dict[str, Dict[str, str]] = {}
+        self._pending_resets: deque = deque(maxlen=MAX_PENDING_RESETS)
+        self.pool_resets: int = 0
+        self.pool_opens: int = 0
         self.monitored_models: List[str] = []
         self.last_activity_epoch: Optional[float] = None
 
@@ -436,7 +513,7 @@ class HostRegistry:
         """
         for name in (
             "probe_count", "ok_count", "failed_count", "unchanged_count",
-            "unavailable_count", "incident_count",
+            "unavailable_count", "incident_count", "conn_resets", "conn_opens",
         ):
             setattr(target, name, getattr(target, name) + getattr(source, name))
         target.healthy_streak = max(target.healthy_streak, source.healthy_streak)
@@ -449,7 +526,9 @@ class HostRegistry:
         if not target.first_seen_ts or (source.first_seen_ts and source.first_seen_ts < target.first_seen_ts):
             target.first_seen_ts = source.first_seen_ts
         target.last_seen_ts = max(source.last_seen_ts, target.last_seen_ts)
-        for name in ("last_seen_epoch", "last_ok_epoch", "last_failed_epoch"):
+        if source.conn_last_ts > target.conn_last_ts:
+            target.conn_last_ts = source.conn_last_ts
+        for name in ("last_seen_epoch", "last_ok_epoch", "last_failed_epoch", "conn_last_epoch"):
             pair = [v for v in (source.__dict__[name], target.__dict__[name]) if v is not None]
             target.__dict__[name] = max(pair) if pair else None
         if [v for v in (source.first_seen_epoch, target.first_seen_epoch) if v is not None]:
@@ -472,12 +551,84 @@ class HostRegistry:
         if target.key not in self.order and first_position is not None:
             self.order.insert(min(first_position, len(self.order)), target.key)
         self._by_url.pop(source.key, None)
+        self._unindex(source.key)
         self._index(target)
 
     def _index(self, rec: HostRecord) -> None:
-        """URL index: keep-alive lines name a host but never a config id."""
+        """URL and address indexes: keep-alive and pool lines name a host only."""
         if rec.host_url:
             self._by_url[rec.host_url] = rec.key
+            ip, port = _split_endpoint(rec.host_url)
+            self._by_ip.setdefault(ip, {})[port] = rec.key
+
+    def _unindex(self, key: str) -> None:
+        """Forget every address a record about to be merged away was indexing."""
+        for ip, ports in list(self._by_ip.items()):
+            for port, owner in list(ports.items()):
+                if owner == key:
+                    del ports[port]
+            if not ports:
+                del self._by_ip[ip]
+
+    def _set_url(
+        self,
+        rec: HostRecord,
+        url: str,
+        fill: bool = False,
+        ts: str = "",
+        epoch: Optional[float] = None,
+    ) -> None:
+        """Point *rec* at *url*, keep the indexes current and settle pending resets.
+
+        ``fill`` is for the lines that only name a host and can arrive before
+        the monitor does (``unavailable``, keep-alive): they must not displace a
+        URL the monitor already established.
+        """
+        if not url or (fill and rec.host_url):
+            return
+        if rec.host_url and rec.host_url != url:
+            old_ip, old_port = _split_endpoint(rec.host_url)
+            ports = self._by_ip.get(old_ip)
+            if ports is not None:
+                ports.pop(old_port, None)
+                if not ports:
+                    del self._by_ip[old_ip]
+        rec.host_url = url
+        self._index(rec)
+        ip, port = _split_endpoint(url)
+        self._flush_pool_reset(ip, port, ts, epoch)
+
+    def _flush_pool_reset(
+        self,
+        ip: str,
+        port: str,
+        ts: str = "",
+        epoch: Optional[float] = None,
+    ) -> Optional[HostRecord]:
+        """Charge the oldest dropped connection on *ip* to the host it precedes.
+
+        ``Resetting dropped connection`` names an address without a port, and a
+        fleet can park several hosts on one address — three of the five in the
+        2026-12-06 log live on ``192.168.100.70``. Charging the reset to the host
+        the call that follows it names keeps 2905 of those resets from landing on
+        all three hosts at once.
+        """
+        if not ip or not port or not self._pending_resets:
+            return None
+        rec = self.hosts.get(self._by_ip.get(ip, {}).get(port, ""))
+        if rec is None:
+            return None
+        for index, pending in enumerate(self._pending_resets):
+            if pending["ip"] != ip:
+                continue
+            del self._pending_resets[index]
+            rec.conn_resets += 1
+            rec.conn_last_ts = ts or rec.conn_last_ts
+            if epoch is not None:
+                rec.conn_last_epoch = epoch
+            self._record_time(rec, ts, epoch)
+            return rec
+        return None
 
     # ------------------------------------------------------------- bookkeeping
     def _record_time(self, rec: HostRecord, ts: str, epoch: Optional[float]) -> None:
@@ -546,6 +697,8 @@ class HostRegistry:
             return self._ingest_status_probe(payload)
         if kind == "unavailable":
             return self._ingest_unavailable(payload)
+        if kind in ("pool_reset", "pool_open", "pool_call"):
+            return self._ingest_pool(payload)
         if kind == "backend":
             rec = self.observe_request(
                 config_id=payload["config_id"],
@@ -558,6 +711,29 @@ class HostRegistry:
             return {"kind": "backend", "host": rec.to_dict(detailed=False)}
         return None
 
+    def _ingest_pool(self, payload: Dict) -> Dict:
+        """Count urllib3 pool churn against the host the call names."""
+        kind = payload["kind"]
+        ip, port = payload.get("host") or "", payload.get("port") or ""
+        ts, epoch = payload["ts"], payload["ts_epoch"]
+        if kind == "pool_reset":
+            self.pool_resets += 1
+            self._pending_resets.append({"ip": ip, "ts": ts, "epoch": epoch})
+            return {"kind": kind, "host": None}
+        if kind == "pool_open":
+            self.pool_opens += 1
+        rec = self.hosts.get(self._by_ip.get(ip, {}).get(port, "")) if ip and port else None
+        if rec is None:
+            return {"kind": kind, "host": None}
+        if kind == "pool_open":
+            rec.conn_opens += 1
+            rec.conn_last_ts = ts
+            rec.conn_last_epoch = epoch
+            self._record_time(rec, ts, epoch)
+        else:
+            self._flush_pool_reset(ip, port, ts, epoch)
+        return {"kind": kind, "host": rec.to_dict(detailed=False)}
+
     def _ingest_status_probe(self, payload: Dict) -> Dict:
         config_id = payload.get("config_id") or ""
         url = payload.get("probe_url") or ""
@@ -566,9 +742,7 @@ class HostRegistry:
             rec.config_id = config_id
         if payload.get("model"):
             rec.model = payload["model"]
-        if url:
-            rec.host_url = url
-            self._by_url[url] = rec.key
+        self._set_url(rec, url)
 
         raw_status = payload["raw_status"]
         ts, epoch = payload["ts"], payload["ts_epoch"]
@@ -608,9 +782,7 @@ class HostRegistry:
             rec.config_id = config_id
         if payload.get("model") and rec.model == "-":
             rec.model = payload["model"]
-        if url and not rec.host_url:
-            rec.host_url = url
-            self._by_url[url] = rec.key
+        self._set_url(rec, url, fill=True)
         ts, epoch = payload["ts"], payload["ts_epoch"]
         # Evidence of a real outage. Deliberately *not* counted as a probe: the
         # status line for the same check already is one.
@@ -627,9 +799,7 @@ class HostRegistry:
         if not url:
             return {"kind": "keep_alive", "host": None}
         rec = self._resolve("", url, payload)
-        if not rec.host_url:
-            rec.host_url = url
-            self._by_url[url] = rec.key
+        self._set_url(rec, url, fill=True)
         if payload.get("requested_model") and rec.model == "-":
             rec.model = payload["requested_model"]
         current = payload.get("current_model") or ""
@@ -663,9 +833,7 @@ class HostRegistry:
         rec = self._resolve(config_id or "", url, {})
         if config_id:
             rec.config_id = config_id
-        if url:
-            rec.host_url = url
-            self._by_url[url] = rec.key
+        self._set_url(rec, url, ts=ts, epoch=ts_epoch)
         if model and rec.model == "-":
             rec.model = model
         if engine and rec.engine == "-":
@@ -772,6 +940,11 @@ class HostRegistry:
                 "ok": ok,
                 "failed": failed,
                 "availability_pct": round(100.0 * ok / (ok + failed), 1) if (ok + failed) else None,
+                "connection_resets": self.pool_resets,
+                "connection_opens": self.pool_opens,
+                # Resets whose replacement call never named a known host: the
+                # address is in the pool index but the port is not.
+                "connection_unattributed": len(self._pending_resets),
             },
             "stale_after_s": self.stale_after_s,
             "last_activity_epoch": self.last_activity_epoch,

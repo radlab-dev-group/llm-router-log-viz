@@ -475,6 +475,7 @@ body[data-tab="diagnostics"] .diagnostics-view { display: grid; }
 body:not([data-tab="agentic_codex"]) .status-row .meta.codex-only { display: none; }
 body:not([data-tab="agentic_knowledge"]) .status-row .meta.knowledge-only { display: none; }
 body:not([data-tab="diagnostics"]) .status-row .meta.diagnostics-only { display: none; }
+body:not([data-tab="live_monitor"]) .status-row .meta.pool-only { display: none; }
 
 .knowledge-view, .diagnostics-view {
   grid-template-columns: minmax(0, 1fr);

@@ -77,6 +77,7 @@
   const monitorNoteEl = document.getElementById("monitor-note");
   const monitorDetailToggle = document.getElementById("monitor-detail");
   const hostCountEl = document.getElementById("host-count");
+  const poolCountEl = document.getElementById("pool-count");
   const downCountEl = document.getElementById("down-count");
   // agentic_knowledge view
   const knWiringEl = document.getElementById("kn-wiring");
@@ -157,6 +158,21 @@
 
   function fmtInterval(seconds) {
     return seconds == null ? "—" : `${Number(seconds).toFixed(1)}s`;
+  }
+
+  function fmtCount(value) {
+    if (value == null) return "—";
+    return Number(value).toLocaleString("pl-PL");
+  }
+
+  // urllib3 counts how much of the fleet's traffic rides a connection that
+  // survived: a dropped one is reset before the call that replaces it, a fresh
+  // one is opened when the pool has nothing left to hand out.
+  function poolText(counts) {
+    const resets = counts && counts.connection_resets;
+    const opens = counts && counts.connection_opens;
+    if (!resets && !opens) return "";
+    return `${fmtCount(resets || 0)} martwych · ${fmtCount(opens || 0)} nowych`;
   }
 
   // The keep-alive line is the question the balancer asks a moment before
@@ -889,6 +905,7 @@
     "knowledge-only": "agentic_knowledge",
     "diagnostics-only": "diagnostics",
     "codex-history-only": "codex_history",
+    "pool-only": "live_monitor",
   };
 
   let activeTab = "live_monitor";
@@ -1052,6 +1069,9 @@
         ? `<span class="host-reason err">awaria od ${esc(shortTs(openInc.started_ts))} — ${esc(fmtDuration(openInc.duration_ms))}</span>`
         : (h.last_reason && h.last_reason !== "-" ? `<span class="host-reason ${status === "down" ? "err" : ""}">${esc(h.last_reason)}</span>` : "");
       const occ = occupancyOf(h);
+      const pool = h.conn_resets || h.conn_opens
+        ? `${fmtCount(h.conn_resets)} martwych · ${fmtCount(h.conn_opens)} nowych`
+        : "";
       return `
         <article class="host-card st-${status} ${selectedHostKey === h.key ? "selected" : ""}" data-host-key="${esc(h.key)}" title="${esc(title)}">
           <div class="host-card-head">
@@ -1066,6 +1086,7 @@
             <span><span class="k">ok</span> ${h.ok_count} · <span class="k">fail</span> ${h.failed_count} · <span class="k">unch</span> ${h.unchanged_count}</span>
             ${h.unavailable_count ? `<span><span class="k">warn</span> ${h.unavailable_count}</span>` : ""}
           </div>
+          ${pool ? `<div class="host-meta-row" title="Pula urllib3 do tego hosta: ${esc(pool)}. Martwy connection jest zerwany i zastępowany nowym, zanim router wyśle na niego zapytanie."><span><span class="k">pula</span> <b>${esc(pool)}</b></span></div>` : ""}
           ${occ ? `<div class="host-meta-row" title="${esc(occ[1])}"><span><span class="k">keep-alive</span> <b>${esc(occ[0])}</b></span></div>` : ""}
           ${incNote}
         </article>
@@ -1081,6 +1102,14 @@
     const down = totals.down || 0;
     downCountEl.textContent = String(down);
     downCountEl.style.color = down > 0 ? "var(--red)" : "var(--fg)";
+    if (poolCountEl) {
+      const text = poolText(totals);
+      const pending = totals.connection_unattributed || 0;
+      poolCountEl.textContent = text || "—";
+      poolCountEl.parentElement.title = pending
+        ? `${text} — ${pending} zerwań czeka na zapytanie, które nazwałoby port hosta`
+        : "Zerwane i otwierane połączenia urllib3 do hostów w tym logu.";
+    }
     if (monitorNoteEl) {
       const stale = totals.stale || 0;
       monitorNoteEl.textContent = stale ? `${stale} stale` : "";
@@ -1137,6 +1166,7 @@
       <div class="kv-row"><span class="k">ok / fail</span><span>${host.ok_count} / ${host.failed_count}</span></div>
       <div class="kv-row"><span class="k">unch / warn</span><span>${host.unchanged_count} / ${host.unavailable_count}</span></div>
       <div class="kv-row"><span class="k">cadencja</span><span>${fmtInterval(host.probe_interval_s)}</span></div>
+      ${host.conn_resets || host.conn_opens ? `<div class="kv-row" title="urllib3 trzyma pulę połączeń do tego hosta. Martwe bywają zerwane i zastępowane, zanim router wyśle na nie zapytanie — więc tyle razy pool musiał się przebudować."><span class="k">pula</span><span>${fmtCount(host.conn_resets)} martwych · ${fmtCount(host.conn_opens)} nowych${host.conn_last_ts ? ` · ostatnio ${esc(shortTs(host.conn_last_ts))}` : ""}</span></div>` : ""}
       <div class="kv-row"><span class="k">first seen</span><span>${esc(shortTs(host.first_seen_ts))}</span></div>
       <div class="kv-row"><span class="k">last seen</span><span>${esc(shortTs(host.last_seen_ts))}</span></div>
       ${occ ? `<div class="kv-row" title="${esc(occ[1])}"><span class="k">keep-alive</span><span>${esc(occ[0])} — ${esc(host.keep_alive.requested_model || "")}</span></div>` : ""}

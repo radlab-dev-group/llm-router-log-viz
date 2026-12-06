@@ -146,6 +146,25 @@
     return `<span class="cx-chip${cls ? ` ${cls}` : ""}">${esc(label)}</span>`;
   }
 
+  // The CLI names the workspace it ran in by absolute path; the timeline only
+  // has room for the directory.
+  function repoName(path) {
+    const text = String(path || "");
+    return text ? text.split("/").filter(Boolean).pop() || text : "";
+  }
+
+  // `*` is the CLI's own `has_changes`: the tree was dirty when the request went out.
+  function repoLabel(step) {
+    if (!step.repo) return "";
+    return `${repoName(step.repo)}${step.repo_dirty ? "*" : ""}`;
+  }
+
+  // A turn that runs outside a checkout names no workspace; the CLI says
+  // `projectless` instead, which is the reason a session can have no repository.
+  function workspaceLabel(step) {
+    return repoLabel(step) || step.workspace_kind || "";
+  }
+
   function barList(rows, key, cls) {
     if (!rows || !rows.length) return '<div class="muted">brak danych</div>';
     const max = Math.max(...rows.map((row) => row.count || 0), 1);
@@ -292,6 +311,8 @@
         ${row.failed ? chip(`${row.failed} ✗`, "bad") : ""}
         ${chip(`${row.runs} run`)}
         ${chip(`${row.turns} tur`)}
+        ${row.windows > 1 ? chip(`${row.windows} okna`, "muted") : ""}
+        ${(row.repos || []).length > 1 ? chip(`${row.repos.length} repo`, "muted") : ""}
         ${chip(`${(row.sources || []).length} plików`, "muted")}
       </div>
     </button>`;
@@ -364,7 +385,17 @@
       ["rozkład", `${row.kb_total} KB`],
       ["zasięg", row.span_s != null ? fmtDuration(row.span_s * 1000) : "—"],
     ];
+    if (row.windows) tiles.splice(3, 0, ["okna kontekstu", row.windows]);
     const models = Object.entries(row.models || {}).map(([model, count]) => `${model} ×${count}`).join(", ");
+    // Every request the CLI sent names the checkout it ran in, so a session is
+    // really "these repos, at these commits, sometimes dirty".
+    const repos = (row.repos || []).map((repo) => `
+      <span class="cx-chip" title="${esc(repo.path)}${repo.remote ? `\n${esc(repo.remote)}` : ""}">
+        ${esc(repo.name || repo.path)}${repo.commits && repo.commits.length ? ` @${esc(repo.commits.join(" · "))}` : ""}
+        ${repo.dirty ? ` · ${repo.dirty}/${repo.requests} dirty` : ""}
+      </span>`).join("");
+    const kinds = Object.entries(row.workspace_kinds || {}).map(([kind, count]) =>
+      `<span class="cx-chip muted" title="tury uruchomione poza checkoutem — ${esc(kind)}">${esc(kind)} ${count}</span>`).join("");
     els.session.innerHTML = `
       <div class="cx-session-head">
         <div class="cx-session-title">${esc(row.title || "sesja bez polecenia")}</div>
@@ -377,6 +408,7 @@
       <div class="stat-row cx-session-stats">
         ${tiles.map(([label, value]) => `<div class="stat-tile"><div class="stat-value">${esc(value == null ? "—" : value)}</div><div class="stat-label">${esc(label)}</div></div>`).join("")}
       </div>
+      ${(repos || kinds) ? `<div class="cx-sources" title="workspace, w którym agent pracował — remote, commit i czy drzewo było brudne">${repos}${kinds}</div>` : ""}
       <div class="cx-sources">${(row.sources || []).map((name) => `<span class="cx-chip muted">${esc(name)}</span>`).join("")}</div>`;
   }
 
@@ -694,6 +726,12 @@
     if (calls) chips.push(chip(`${calls} wywołań`));
     if (failed) chips.push(chip(`${failed} ✗`, "bad"));
     if (step.has_text) chips.push(chip("json schema", "muted"));
+    // What the CLI said about the request, next to what the router decided.
+    if (step.window != null) chips.push(chip(`okno ${step.window}`, "muted"));
+    if (workspaceLabel(step)) chips.push(chip(workspaceLabel(step), "muted"));
+    if (step.request_kind && step.request_kind !== "turn") {
+      chips.push(chip(step.request_kind, "warn"));
+    }
     const badge = mode || gold
       ? `<span class="badge ${modeClass(mode || gold)}${gold ? " is-gold" : ""}"`
         + `${gold ? ' title="etykieta gold — router tego requestu nie route\'ował"' : ""}>${esc(mode || gold)}</span>`
@@ -845,6 +883,24 @@
       ["źródło", `<span class="mono">${esc(step.source_name)}:${step.line}</span>`],
       ["run / turn / request", `${step.run} / ${step.turn} / #${step.seq}`],
       ["thread", `<span class="mono">${esc(step.thread)}</span>`],
+      ...(step.request_kind ? [["typ requestu", esc(step.request_kind)]] : []),
+      ...(step.window != null ? [[
+        "okno kontekstu",
+        `#${step.window}${step.window_id ? ` · <span class="mono">${esc(step.window_id)}</span>` : ""}`,
+      ]] : []),
+      ...((step.repo || step.workspace_kind) ? [[
+        "workspace",
+        (step.repo
+          ? `<span class="mono" title="${esc(step.repo)}">${esc(repoName(step.repo))}`
+          : `<span class="mono">${esc(step.workspace_kind)}</span>`)
+        + `${step.repo_commit ? `@${esc(step.repo_commit)}` : ""}${step.repo_dirty ? " *" : ""}</span>`
+        + (step.repo_remote ? ` <span class="muted">${esc(step.repo_remote)}</span>` : ""),
+      ]] : []),
+      ...(step.history_init ? [["historia", esc(step.history_init)]] : []),
+      ...(step.turn_start_epoch ? [[
+        "start tury",
+        esc(new Date(step.turn_start_epoch * 1000).toISOString().replace("T", " ").slice(0, 19)),
+      ]] : []),
     ];
   }
 

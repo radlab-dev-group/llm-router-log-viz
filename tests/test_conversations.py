@@ -69,6 +69,39 @@ def payload(items, thread="t-1", model="auto_codex", **extra):
     return body
 
 
+def turn_metadata(**fields):
+    """The escaped JSON the CLI hides in ``x-codex-turn-metadata``.
+
+    The router flattens request headers into ``client_metadata``, so the CLI's
+    own description of the turn arrives as a string inside a string.
+    """
+    base = {
+        "installation_id": "inst-1",
+        "session_id": "t-1",
+        "thread_id": "t-1",
+        "turn_id": "turn-1",
+        "window_id": "t-1:3",
+        "window_number": 3,
+        "context_window_id": "ctx-3",
+        "request_kind": "turn",
+        "history_initialization": "new",
+        "sandbox": "none",
+        "sandbox_mode": "danger-full-access",
+        "turn_started_at_unix_ms": 1796510467259,
+    }
+    base.update(fields)
+    return json.dumps(base, ensure_ascii=False)
+
+
+GIT_WORKSPACE = {
+    "/srv/repo": {
+        "associated_remote_urls": {"origin": "https://github.com/radlab-dev-group/llm-router"},
+        "latest_git_commit_hash": "72b47a2e055593da3c50fac23232164434c2a43b",
+        "has_changes": True,
+    }
+}
+
+
 def block(_unused, payload_body, ts):
     """One logged request: the header line ending in ``{``, then the body.
 
@@ -377,3 +410,75 @@ def _write_log(path, text, name=None):
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8")
     return target
+
+
+# ------------------------------------------------------- what the CLI said itself
+def test_turn_metadata_is_read_out_of_client_metadata():
+    index = ConversationIndex()
+    body = payload(BASE_ITEMS, client_metadata={
+        "thread_id": "t-1",
+        "turn_id": "turn-1",
+        "x-codex-turn-metadata": turn_metadata(workspaces=GIT_WORKSPACE),
+    })
+    step = index.add_payload("a.log", 10, TS1, body, offset=0)
+    assert step["request_kind"] == "turn"
+    assert step["window"] == 3
+    assert step["window_id"] == "ctx-3"
+    assert step["installation"] == "inst-1"
+    assert step["repo"] == "/srv/repo"
+    assert step["repo_remote"] == "https://github.com/radlab-dev-group/llm-router"
+    assert step["repo_commit"] == "72b47a2e0555"
+    assert step["repo_dirty"] is True
+    assert step["history_init"] == "new"
+    assert step["turn_start_epoch"] == 1796510467.259
+
+
+def test_a_projectless_turn_names_no_workspace_but_says_why():
+    index = ConversationIndex()
+    body = payload(BASE_ITEMS, client_metadata={
+        "thread_id": "t-1",
+        "x-codex-turn-metadata": turn_metadata(workspace_kind="projectless"),
+    })
+    step = index.add_payload("a.log", 10, TS1, body, offset=0)
+    assert step["repo"] == ""
+    assert step["repo_dirty"] is None
+    assert step["workspace_kind"] == "projectless"
+    session = index.snapshot()["sessions"][0]
+    assert session["repos"] == []
+    assert session["workspace_kinds"] == {"projectless": 1}
+
+
+def test_a_broken_turn_metadata_is_ignored_not_raised():
+    index = ConversationIndex()
+    body = payload(BASE_ITEMS, client_metadata={
+        "thread_id": "t-1",
+        "x-codex-turn-metadata": "{ nie json",
+    })
+    step = index.add_payload("a.log", 10, TS1, body, offset=0)
+    assert step is not None
+    assert step["request_kind"] == ""
+    assert step["window"] is None
+    assert step["repo"] == ""
+
+
+def test_a_session_reports_its_windows_and_repos():
+    index = ConversationIndex()
+    for number, (ts, meta) in enumerate([
+        (TS1, turn_metadata(window_number=0, context_window_id="ctx-a",
+                            workspaces=GIT_WORKSPACE)),
+        (TS2, turn_metadata(window_number=1, context_window_id="ctx-a",
+                            workspaces=GIT_WORKSPACE)),
+        (TS3, turn_metadata(request_kind="compaction", window_number=2,
+                            context_window_id="ctx-b", workspace_kind="projectless")),
+    ], 1):
+        index.add_payload("a.log", 10 + number, ts, payload(
+            BASE_ITEMS, client_metadata={"thread_id": "t-1", "x-codex-turn-metadata": meta},
+        ), offset=0)
+    session = index.snapshot()["sessions"][0]
+    assert session["windows"] == 2
+    assert session["request_kinds"] == {"turn": 2, "compaction": 1}
+    assert session["workspace_kinds"] == {"projectless": 1}
+    assert len(session["repos"]) == 1
+    repo = session["repos"][0]
+    assert (repo["name"], repo["requests"], repo["dirty"]) == ("repo", 2, 2)
+    assert repo["commits"] == ["72b47a2e0555"]

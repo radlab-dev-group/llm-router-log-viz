@@ -15,6 +15,13 @@ browsable history:
   ``input`` extends the previous one) and stores every item once, keyed by its
   stable id -- one measured session repeats the same 1241 items 97 times.
 
+A request also carries the CLI's own description of itself: the router
+flattens the request headers into ``client_metadata``, and
+``x-codex-turn-metadata`` is an escaped JSON document saying which context
+window the request belongs to, whether its history was new, which sandbox it
+ran in and -- most usefully -- the workspace it ran in, with the remote, the
+commit and whether the tree was dirty.
+
 Only summaries live in memory: a request keeps its decision, its counters and
 the ids it carried; item texts are projected once through
 :mod:`payload_items`. The raw body behind the detail drawer is fetched on
@@ -64,6 +71,12 @@ MAX_RESCAN_BLOCKS = 20000
 BLOCK_MAX_LINES = 200_000
 BLOCK_MAX_BYTES = 24 * 1024 * 1024
 AUX_MODES = ("aux_title", "compaction")
+#: The header the Codex CLI fills with a JSON description of the turn; the
+#: router flattens request headers into ``client_metadata``, so it arrives as
+#: an escaped string rather than an object.
+TURN_METADATA_KEY = "x-codex-turn-metadata"
+#: How much of a commit hash to keep. Twelve is what ``git log --oneline`` shows.
+COMMIT_SHORT = 12
 
 
 # --------------------------------------------------------------- block reader
@@ -303,6 +316,51 @@ def _similarity(value: Any) -> Optional[float]:
     return None if number is None else round(number, 3)
 
 
+def _int_field(value: Any) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _epoch_ms(value: Any) -> Optional[float]:
+    """Milliseconds since the epoch, as the seconds the rest of the module uses."""
+    millis = _float(value)
+    return None if millis is None else millis / 1000.0
+
+
+def _turn_metadata(metadata: Dict) -> Dict:
+    """The JSON document the CLI hides inside ``x-codex-turn-metadata``.
+
+    The router flattens the request's headers into ``client_metadata``, so the
+    CLI's own description of the turn arrives as an escaped string. It says
+    which context window the request belongs to, whether the history behind it
+    was new, which sandbox it ran in and which workspace — with the remote, the
+    commit and whether the tree was dirty.
+    """
+    raw = metadata.get(TURN_METADATA_KEY)
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _workspace(workspaces: Any) -> Tuple[str, Dict]:
+    """The one workspace a turn ran in, as ``(path, facts)``.
+
+    Codex reports a map, and a turn is run from one directory, so the first
+    entry is the answer; anything else is kept by the caller's own accounting.
+    """
+    if not isinstance(workspaces, dict) or not workspaces:
+        return "", {}
+    path = next(iter(workspaces))
+    facts = workspaces.get(path)
+    return path, (facts if isinstance(facts, dict) else {})
+
+
 # ---------------------------------------------------------------------- index
 class ConversationIndex:
     """Sessions, runs and items recovered from Codex request bodies."""
@@ -415,6 +473,14 @@ class ConversationIndex:
             items = []
         metadata = payload.get("client_metadata")
         metadata = metadata if isinstance(metadata, dict) else {}
+        turn = _turn_metadata(metadata)
+        repo_path, repo = _workspace(turn.get("workspaces"))
+        remote = ""
+        urls = repo.get("associated_remote_urls")
+        if isinstance(urls, dict) and urls:
+            remote = str(next(iter(urls.values())) or "")
+        commit = str(repo.get("latest_git_commit_hash") or "")[:COMMIT_SHORT]
+        dirty = repo.get("has_changes")
         thread = (
             metadata.get("thread_id")
             or metadata.get("session_id")
@@ -447,6 +513,25 @@ class ConversationIndex:
                 "turn_id": metadata.get("turn_id") or None,
                 "root_turn_id": metadata.get("root_turn_id") or None,
                 "cache_key": payload.get("prompt_cache_key") or None,
+                # What the CLI said about the turn, not what the router decided.
+                "request_kind": str(turn.get("request_kind") or ""),
+                "window": _int_field(turn.get("window_number")),
+                "window_id": str(
+                    turn.get("context_window_id") or metadata.get("x-codex-window-id") or ""
+                ),
+                "installation": str(
+                    turn.get("installation_id") or metadata.get("x-codex-installation-id") or ""
+                ),
+                "repo": repo_path,
+                "repo_remote": remote,
+                "repo_commit": commit,
+                "repo_dirty": bool(dirty) if dirty is not None else None,
+                # Not every turn runs in a checkout: the CLI says `projectless`
+                # instead of naming a workspace, which is why a session can have
+                # no repository at all.
+                "workspace_kind": str(turn.get("workspace_kind") or ""),
+                "history_init": str(turn.get("history_initialization") or ""),
+                "turn_start_epoch": _epoch_ms(turn.get("turn_started_at_unix_ms")),
                 "item_ids": [str(item.get("id") or "") for item in items if isinstance(item, dict)][
                     :MAX_STEP_IDS
                 ],
@@ -478,6 +563,30 @@ class ConversationIndex:
             self.steps.append(step)
             session["source_counts"][source] += 1
             session["model_counts"][step["model"]] += 1
+            if step["window_id"]:
+                session["window_ids"].add(step["window_id"])
+            if step["request_kind"]:
+                session["request_kinds"][step["request_kind"]] += 1
+            if step["workspace_kind"]:
+                session["workspace_kinds"][step["workspace_kind"]] += 1
+            if step["repo"]:
+                repo = session["repos"].setdefault(step["repo"], {
+                    "path": step["repo"],
+                    "remote": step["repo_remote"],
+                    "commits": set(),
+                    "requests": 0,
+                    "dirty": 0,
+                    "clean": 0,
+                })
+                if step["repo_remote"] and not repo["remote"]:
+                    repo["remote"] = step["repo_remote"]
+                if step["repo_commit"]:
+                    repo["commits"].add(step["repo_commit"])
+                repo["requests"] += 1
+                if step["repo_dirty"] is True:
+                    repo["dirty"] += 1
+                elif step["repo_dirty"] is False:
+                    repo["clean"] += 1
             if epoch is not None:
                 if session["start_epoch"] is None:
                     session["start_epoch"] = epoch
@@ -642,6 +751,12 @@ class ConversationIndex:
                 "peak_items": 0,
                 "last_items": 0,
                 "last_mode": None,
+                # Context windows and repositories the CLI described, so the rail
+                # can say how much of a session was one window in one checkout.
+                "window_ids": set(),
+                "request_kinds": Counter(),
+                "workspace_kinds": Counter(),
+                "repos": {},
                 "_meta": None,
                 "_ordered": None,
                 "_runs": None,
@@ -933,6 +1048,16 @@ class ConversationIndex:
             "thread": step["thread"],
             "root_turn_id": step.get("root_turn_id"),
             "cache_key": step.get("cache_key"),
+            "request_kind": step.get("request_kind") or "",
+            "window": step.get("window"),
+            "window_id": step.get("window_id") or "",
+            "repo": step.get("repo") or "",
+            "repo_remote": step.get("repo_remote") or "",
+            "repo_commit": step.get("repo_commit") or "",
+            "repo_dirty": step.get("repo_dirty"),
+            "workspace_kind": step.get("workspace_kind") or "",
+            "history_init": step.get("history_init") or "",
+            "turn_start_epoch": step.get("turn_start_epoch"),
             "cwd": (meta or {}).get("cwd") or "",
         }
 
@@ -1060,6 +1185,21 @@ class ConversationIndex:
             "models": dict(session["model_counts"]),
             "sources": [Path(name).name for name in session["sources"]],
             "source_paths": list(session["sources"]),
+            "windows": len(session["window_ids"]),
+            "request_kinds": dict(session["request_kinds"]),
+            "workspace_kinds": dict(session["workspace_kinds"]),
+            "repos": [
+                {
+                    "path": repo["path"],
+                    "name": Path(repo["path"]).name,
+                    "remote": repo["remote"],
+                    "commits": sorted(repo["commits"]),
+                    "requests": repo["requests"],
+                    "dirty": repo["dirty"],
+                    "clean": repo["clean"],
+                }
+                for repo in sorted(session["repos"].values(), key=lambda item: -item["requests"])
+            ],
             "start_ts": session["start_ts"],
             "end_ts": session["end_ts"],
             "start_epoch": session["start_epoch"],

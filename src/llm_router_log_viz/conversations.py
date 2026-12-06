@@ -48,6 +48,7 @@ from .parser import (
     MemorySkipBuffer,
     is_codex_routing_line,
     parse_codex_routing_line,
+    request_context_id,
     strip_request_context,
 )
 from .payload_items import ITEM_TEXT_CAP, clip, compact_item, session_meta
@@ -141,8 +142,22 @@ class PayloadBlockReader:
         self._start_offset = None
         self._bytes = 0
 
-    def feed(self, line: str, line_no: int = 0, offset: Optional[int] = None) -> Optional[Dict]:
-        """Feed one log line; return the completed block, if this line closed it."""
+    def feed(
+        self,
+        line: str,
+        line_no: int = 0,
+        offset: Optional[int] = None,
+        request_id: str = "",
+    ) -> Optional[Dict]:
+        """Feed one log line; return the completed block, if this line closed it.
+
+        *request_id* is the id the router tagged this very line with, lifted by
+        the caller before the marker is stripped -- the marker is the only place
+        it is written. The reader keeps it to name the body the line closed: the
+        ``}`` that ends a request body carries the id of the request whose body
+        it was, so a block is labelled with the router's own number for it even
+        when no ``Codex routing:`` line survives below the body.
+        """
         # The marker comes off first: the router tags the line it just wrote
         # with the request it belongs to, the closing ``}`` of a body included,
         # and ``} [request_id=...]`` is not the ``}`` the block ends on.
@@ -154,6 +169,7 @@ class PayloadBlockReader:
                     "line": self._start_line,
                     "ts": self._start_ts,
                     "offset": self._start_offset,
+                    "request_id": request_id,
                     # The buffer holds the lines *after* the opening brace, so
                     # the root object is closed here rather than by a log line.
                     "text": "\n".join(self._buffer) + "\n}",
@@ -198,15 +214,19 @@ def iter_log_records(path: Any, reader: Optional[PayloadBlockReader] = None) -> 
             if not raw:
                 break
             number += 1
+            text = raw.decode("utf-8", "replace").rstrip("\n")
+            # The id is lifted before the marker is stripped, because the marker
+            # is the only place the router writes it.
+            request_id = request_context_id(text) or ""
             # The router's request marker is off before anybody reads the line:
             # the block reader needs the bare ``}`` and the decision below it
             # needs its last field to be the field, not the marker.
-            line = strip_request_context(raw.decode("utf-8", "replace").rstrip("\n"))
+            line = strip_request_context(text)
             # Fed before anything else reads the line: a refusal is claimed only
             # by the decision on the very next one, and only the distance
             # between them says whether that decision ever arrived.
             memory.feed(line)
-            block = reader.feed(line, line_no=number, offset=offset)
+            block = reader.feed(line, line_no=number, offset=offset, request_id=request_id)
             if block is not None:
                 yield {"kind": "payload", **block}
             elif not reader.is_body_line(line):
@@ -214,6 +234,9 @@ def iter_log_records(path: Any, reader: Optional[PayloadBlockReader] = None) -> 
                 # decision; the refusal above it names no request of its own.
                 decision = parse_codex_routing_line(line, line_no=number)
                 if decision is not None:
+                    # The decision names the request it answered -- its own id,
+                    # not the one below it, because the body was already closed.
+                    decision.request_id = request_id
                     record = decision.to_dict()
                     reason = memory.take()
                     if reason:
@@ -320,6 +343,9 @@ def normalize_decision(raw: Optional[Dict]) -> Optional[Dict]:
         "gold_label": raw.get("gold_label") or None,
         # Not a verdict: the reason the memory behind `memory` was not written.
         "memory_skip": raw.get("memory_skip") or None,
+        # Not a verdict either: the id the router gives the request this
+        # decision answered, so a request can be grepped for in the log.
+        "request_id": raw.get("request_id") or None,
         "ts": raw.get("ts") or None,
         "line_no": raw.get("line_no") or 0,
     }
@@ -448,6 +474,9 @@ class ConversationIndex:
         attaching on arrival keeps the pairing in stream order.
         """
         source = source or self.live_source
+        # The id is lifted before the marker is stripped, because the marker is
+        # the only place the router writes it.
+        request_id = request_context_id(line) or ""
         # Off with the router's request marker: the body closes on a bare ``}``
         # and the decision below it ends on its last field.
         line = strip_request_context(line)
@@ -455,7 +484,7 @@ class ConversationIndex:
         # is claimed only by the decision on the very next one, and only the
         # distance between them says whether that decision ever arrived.
         self._pending_memory.feed(line)
-        block = self._reader.feed(line, line_no=line_no, offset=None)
+        block = self._reader.feed(line, line_no=line_no, offset=None, request_id=request_id)
         step = None
         if block is not None:
             payload = _loads_body(block["text"])
@@ -466,12 +495,16 @@ class ConversationIndex:
                     ts=block["ts"],
                     payload=payload,
                     body=block["text"],
+                    request_id=request_id,
                 )
         elif not self._reader.is_body_line(line) and is_codex_routing_line(line):
             # A `Codex routing:` line inside a body is a quote, not a decision;
             # the refusal above it names no request of its own.
             parsed = parse_codex_routing_line(line, line_no=line_no)
             if parsed is not None:
+                # The decision names the request it answered -- its own id, not
+                # the one below it, because the body was already closed.
+                parsed.request_id = request_id
                 record = parsed.to_dict()
                 reason = self._pending_memory.take()
                 if reason:
@@ -514,6 +547,7 @@ class ConversationIndex:
         offset: Optional[int] = None,
         body: Optional[str] = None,
         doc_file: Optional[str] = None,
+        request_id: str = "",
     ) -> Optional[Dict]:
         """Record one request body and the items it carried.
 
@@ -563,6 +597,10 @@ class ConversationIndex:
                 "doc_file": doc_file,
                 "ts": ts or "",
                 "epoch": epoch,
+                # The router's own number for this request, from the ``}`` that
+                # closed the body it was logged as. Empty for an exported corpus,
+                # which knows the request but not the router's id for it.
+                "request_id": request_id or "",
                 "session": session["id"],
                 "model": str(payload.get("model") or "-"),
                 "thread": str(thread),
@@ -723,16 +761,42 @@ class ConversationIndex:
         if normalized is None:
             return None
         line_no = int(normalized.get("line_no") or 0)
+        request_id = normalized.get("request_id") or ""
         with self.lock:
-            for step in reversed(self.steps[-MAX_DECISION_BACKLOOK:]):
-                if step.get("decision") is not None:
-                    continue
-                if source and step["source"] != source:
-                    continue
-                if line_no and step["line"] and step["line"] > line_no:
-                    continue
-                self._apply_decision(step, normalized)
-                return step
+            window = self.steps[-MAX_DECISION_BACKLOOK:]
+            # The id first. Two requests can be in flight at once and the router
+            # logs both bodies before it logs either decision, so the order the
+            # decisions arrive in is not the order the requests were made in --
+            # on the measured log 4 of 114 decisions were logged against a body
+            # that was not theirs. An id-less decision falls back to the nearest
+            # undecided request, which is the only guess left.
+            by_id = self._undecided(window, source, line_no, request_id)
+            step = by_id or self._undecided(window, source, line_no, "")
+            if step is None:
+                return None
+            self._apply_decision(step, normalized)
+            return step
+
+    @staticmethod
+    def _undecided(
+        window: List[Dict], source: Optional[str], line_no: int, request_id: str
+    ) -> Optional[Dict]:
+        """The request a decision may belong to, newest first.
+
+        An empty *request_id* means the decision carries no id to go by, so any
+        undecided request is a candidate; otherwise only the request the router
+        numbered the same as the decision is one.
+        """
+        for step in reversed(window):
+            if step.get("decision") is not None:
+                continue
+            if source and step["source"] != source:
+                continue
+            if line_no and step["line"] and step["line"] > line_no:
+                continue
+            if request_id and step.get("request_id") not in ("", request_id):
+                continue
+            return step
         return None
 
     @staticmethod
@@ -888,6 +952,7 @@ class ConversationIndex:
                             ts=record["ts"],
                             payload=body or {},
                             offset=record.get("offset"),
+                    request_id=record.get("request_id") or "",
                         )
                     else:
                         step = None
@@ -1103,6 +1168,9 @@ class ConversationIndex:
             "has_offset": step.get("offset") is not None,
             "doc_file": step.get("doc_file"),
             "doc_id": step.get("doc_id"),
+            # The router's number for this request: the id every line of its
+            # life carries, so the request can be grepped for in the log.
+            "request_id": step.get("request_id") or decision.get("request_id") or "",
             "model": step["model"],
             "n_items": step["n_items"],
             "delta": step["delta"],

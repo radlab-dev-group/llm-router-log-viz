@@ -926,6 +926,12 @@
       ["źródło", `<span class="mono">${esc(step.source_name)}:${step.line}</span>`],
       ["run / turn / request", `${step.run} / ${step.turn} / #${step.seq}`],
       ["thread", `<span class="mono">${esc(step.thread)}</span>`],
+      // The router's own number for this request, on every line it wrote about
+      // it -- so the request can be grepped for in the log by this id.
+      ...(step.request_id ? [[
+        "request routera",
+        `<span class="mono">${esc(step.request_id)}</span>`,
+      ]] : []),
       ...(step.request_kind ? [["typ requestu", esc(step.request_kind)]] : []),
       ...(step.window != null ? [[
         "okno kontekstu",

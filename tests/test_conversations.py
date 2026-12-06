@@ -241,6 +241,85 @@ def test_the_live_tail_reads_a_tagged_history(tmp_path):
     assert [step["seq"] for step in index.conversation("t-1")["steps"]] == [1, 2]
 
 
+REQ_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+REQ_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+
+def in_flight_log():
+    """Two requests received before either is dispatched.
+
+    The router writes the body when it receives a request and the
+    ``Codex routing:`` line when it dispatches it, so with two in flight the
+    log holds both bodies first and then both decisions -- in the order the
+    requests arrived, not the order they were answered in. Every line of a
+    request's life carries its id, which is the only thing that says which
+    decision belongs to which body.
+    """
+    def tag(line, request_id):
+        return f"{line} [request_id={request_id}]"
+
+    lines = []
+    for request_id, body, ts in ((REQ_A, payload(BASE_ITEMS), TS1),
+                                 (REQ_B, payload(CHAIN), TS2)):
+        body_lines = block(lines, body, ts)
+        lines += body_lines[:-1]
+        lines.append(tag(body_lines[-1], request_id))
+    lines.append(tag(DECISION, REQ_A))
+    lines.append(tag(DECISION.replace("mode=implement", "mode=git_review"), REQ_B))
+    return "\n".join(lines) + "\n"
+
+
+def test_a_request_carries_the_router_id_off_the_brace_that_closed_it(tmp_path):
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate(tagged_log().splitlines(), 1):
+        index.ingest_line(line, line_no=number)
+    # Both bodies of that log belong to one request id, because the router
+    # wrote it on the ``}`` that closed each of them.
+    steps = index.conversation("t-1")["steps"]
+    assert [step["request_id"] for step in steps] == [REQUEST_ID, REQUEST_ID]
+
+
+def test_a_decision_is_claimed_by_the_router_id_not_by_arrival(tmp_path):
+    """Both bodies on disk before either decision -- so order is not enough."""
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate(in_flight_log().splitlines(), 1):
+        index.ingest_line(line, line_no=number)
+    steps = index.conversation("t-1")["steps"]
+    assert [step["request_id"] for step in steps] == [REQ_A, REQ_B]
+    # Arrival order would have handed the first decision to the newest body.
+    assert [step["mode"] for step in steps] == ["implement", "git_review"]
+
+
+def test_the_scanner_names_a_request_and_claims_its_decision_by_id(tmp_path):
+    log = _write_log(tmp_path, in_flight_log(), "router.log")
+    records = list(iter_log_records(log))
+    assert [record["kind"] for record in records] == ["payload"] * 2 + ["decision"] * 2
+    assert [record["request_id"] for record in records[:2]] == [REQ_A, REQ_B]
+    assert [record["decision"]["request_id"] for record in records[2:]] == [REQ_A, REQ_B]
+
+    index = ConversationIndex()
+    index.scan(log)
+    steps = index.conversation("t-1")["steps"]
+    assert [step["request_id"] for step in steps] == [REQ_A, REQ_B]
+    assert [step["mode"] for step in steps] == ["implement", "git_review"]
+
+
+def test_a_decision_with_no_id_to_go_by_falls_back_to_arrival_order(tmp_path):
+    """The same log with the router's ids taken off: order is all there is."""
+    lines = [
+        line.replace(f" [request_id={REQ_A}]", "").replace(f" [request_id={REQ_B}]", "")
+        for line in in_flight_log().splitlines()
+    ]
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate(lines, 1):
+        index.ingest_line(line, line_no=number)
+    steps = index.conversation("t-1")["steps"]
+    # Nothing names a request, so the first decision lands on the newest body --
+    # exactly the swap the id above is there to correct.
+    assert [step["request_id"] for step in steps] == ["", ""]
+    assert [step["mode"] for step in steps] == ["git_review", "implement"]
+
+
 def test_iter_log_records_yields_payloads_and_decisions_in_stream_order():
     log = _write_log(Path("/tmp") / "conv_iter", history_log(), "router.log")
     records = list(iter_log_records(log))

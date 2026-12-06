@@ -39,8 +39,9 @@ KNOWN_MODES = [
 #: It is always the last thing on the line, so every reader that takes a value
 #: to the end of the line has to know it is there: the bare ``}`` that closes a
 #: request body, ``status=true reason=ok``, and the urllib3 reply the
-#: correlation matches as ``"POST ... HTTP/1.1" 200``. Take it off once, before
-#: the line reaches anybody -- :func:`strip_request_context`.
+#: correlation matches as ``"POST ... HTTP/1.1" 200``. So it comes off at the
+#: front of every reader that reads a value to the end of the line --
+#: :func:`strip_request_context` -- before any of them looks at it.
 _REQUEST_CONTEXT_RE = re.compile(r"[ \t]*\[request_id=[^\]\s]*\][ \t]*$")
 
 

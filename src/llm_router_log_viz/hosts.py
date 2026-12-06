@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
-from .parser import extract_timestamp
+from .parser import extract_timestamp, strip_request_context
 
 STATUS_MARKER = "[provider-monitor.status]"
 MONITOR_MARKER = "[provider-monitor]"
@@ -304,7 +304,13 @@ def parse_pool_line(line: str, line_no: int = 0) -> Optional[Dict]:
 
 
 def parse_host_line(line: str, line_no: int = 0) -> Optional[Dict]:
-    """Classify one line as host evidence, or ``None``."""
+    """Classify one line as host evidence, or ``None``.
+
+    The router's request marker comes off first: a probe reads
+    ``status=true reason=ok`` to the end of the line, and the marker would
+    become the reason every host reported.
+    """
+    line = strip_request_context(line)
     for parse in (
         parse_status_probe_line,
         parse_unavailable_line,

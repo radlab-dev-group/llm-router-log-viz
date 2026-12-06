@@ -88,6 +88,17 @@ def test_parse_host_line_returns_none_for_unrelated_lines():
     assert parse_host_line("2026-11-25 22:30:05,000 INFO api: Masking mappings: {}") is None
 
 
+def test_a_tagged_line_does_not_make_the_marker_the_verdict():
+    """A reinstalled router tags every line, the probe verdicts included."""
+    payload = parse_host_line(probe("true") + " [request_id=-]")
+    assert payload["kind"] == "status_probe"
+    assert payload["reason"] == "ok"
+    tagged = probe("unchanged", reason="unreachable (ConnectionError) (transient, 1/2)")
+    payload = parse_host_line(tagged + " [request_id=d8c0d73d8c634ad385455d56389357d9]")
+    assert payload["reason"] == "unreachable (ConnectionError)"
+    assert payload["transient"] is True
+
+
 # ------------------------------------------------------------------- registry
 def test_registry_counts_probes_and_availability():
     reg = HostRegistry()

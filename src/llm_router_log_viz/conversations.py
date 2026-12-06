@@ -434,6 +434,9 @@ class ConversationIndex:
         attaching on arrival keeps the pairing in stream order.
         """
         source = source or self.live_source
+        # Off with the router's request marker: the body closes on a bare ``}``
+        # and the decision below it ends on its last field.
+        line = strip_request_context(line)
         # Fed before anything else reads the line: a refusal of a routing memory
         # is claimed only by the decision on the very next one, and only the
         # distance between them says whether that decision ever arrived.

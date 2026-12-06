@@ -47,7 +47,7 @@ import re
 from collections import Counter
 from typing import Any, Dict, List, Optional
 
-from .parser import extract_timestamp
+from .parser import extract_timestamp, strip_request_context
 from .hosts import parse_ts_epoch
 
 MAX_INCIDENTS = 200
@@ -242,6 +242,10 @@ def parse_diagnostics_line(line: str, line_no: int = 0) -> Optional[Dict]:
     ``services_thread`` / ``lb_strategy`` / ``slot_warning`` / ``auth`` /
     ``keep_alive`` / ``plugin_failure`` / ``startup``.
     """
+    # The startup configuration, every retry reason and every masking mapping is
+    # read to the end of the line, and the router's request marker is the last
+    # thing on it.
+    line = strip_request_context(line)
     ts = extract_timestamp(line)
 
     def result(**fields) -> Dict:

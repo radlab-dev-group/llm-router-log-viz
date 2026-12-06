@@ -14,6 +14,7 @@ from .parser import (
     extract_timestamp,
     parse_codex_routing_line,
     parse_semantic_routing_line,
+    strip_request_context,
 )
 
 # Path is deliberately generic: real routers log /v1/responses, /v1/chat/completions,
@@ -429,6 +430,10 @@ class RouterEventLog:
         "backend", "error", "response", "semantic", "memory_skip", or ``None``
         for lines that carry no router information.
         """
+        # The router's request marker is lifted before the line is matched: the
+        # upstream reply is recognised by where its ``200`` ends the line, and
+        # the last field of a decision must not turn into the marker.
+        line = strip_request_context(line)
         ts = extract_timestamp(line)
         ts_epoch = parse_ts_epoch(ts)
 

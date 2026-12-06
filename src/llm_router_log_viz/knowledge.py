@@ -33,7 +33,7 @@ import re
 from collections import Counter, deque
 from typing import Any, Dict, List, Optional
 
-from .parser import extract_timestamp
+from .parser import extract_timestamp, strip_request_context
 from .hosts import parse_ts_epoch
 
 # Retention windows: the feed is a recent-line ticker, the counters are
@@ -267,6 +267,9 @@ def parse_knowledge_line(line: str, line_no: int = 0) -> Optional[Dict]:
     warning/error from the layer), and the :data:`BOOTSTRAP_KINDS` the router
     writes about its own start-up.
     """
+    # The reason a knowledge line reports is read to the end of it, and the
+    # router's request marker is the last thing on the line.
+    line = strip_request_context(line)
     ts = extract_timestamp(line)
 
     match = _WIRED_RE.search(line)

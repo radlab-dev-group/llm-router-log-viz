@@ -1270,14 +1270,51 @@
   function renderKnowledgeWiring(knowledge) {
     if (!knWiringEl) return;
     const wiring = knowledge && knowledge.wiring;
-    if (!wiring) {
+    if (wiring) {
+      knWiringEl.innerHTML = wiringChips(wiring.summary)
+        + `<div class="muted" style="font-size:11px;margin-top:6px">${esc(shortTs(wiring.ts))}</div>`;
+      return;
+    }
+    // The plugin never spoke: a log can cover a whole run without one line from
+    // it. The router still says what it wired on the way up, and that is worth
+    // more than "brak linii".
+    const boot = (knowledge && knowledge.bootstrap) || {};
+    const chips = [];
+    for (const plugin of boot.pipeline || []) {
+      chips.push(["potok", plugin, "chip-good"]);
+    }
+    for (const item of boot.registered || []) {
+      chips.push([item.name, item.instance, ""]);
+    }
+    if (boot.index) {
+      chips.push(["indeks", `${boot.index.targets} celu / ${boot.index.embeddings} embeddingów`, ""]);
+    }
+    if (boot.embedding_model) {
+      chips.push(["embedding", boot.embedding_model.split("/").pop(),
+        boot.embedding_loaded ? "chip-good" : "chip-warn"]);
+    }
+    if (boot.embedding_prompts) {
+      chips.push(["prompty", boot.embedding_prompts, ""]);
+    }
+    if (boot.faiss) {
+      chips.push(["faiss", boot.faiss, ""]);
+    }
+    if (!chips.length) {
       knWiringEl.innerHTML = `<div class="muted" style="padding:4px 2px">brak linii `
         + `<span class="mono">agentic knowledge wired</span> — plugin nie byl zaladowany `
         + `lub log nie obejmuje startu procesu</div>`;
       return;
     }
-    knWiringEl.innerHTML = wiringChips(wiring.summary)
-      + `<div class="muted" style="font-size:11px;margin-top:6px">${esc(shortTs(wiring.ts))}</div>`;
+    const when = boot.pipeline_ts || (boot.registered[0] || {}).ts || (boot.index || {}).ts || "";
+    const repeats = boot.pipeline_lines > 1
+      ? `<div class="muted" style="font-size:11px;margin-top:6px">linie potoku router powtarza ${esc(boot.pipeline_lines)}× — raz na rejestrowany handler</div>`
+      : "";
+    knWiringEl.innerHTML = `<div class="muted" style="font-size:11px;margin-bottom:6px">plugin agentic knowledge nie zalogował niczego — poniżej to, co router sam podpiął przy starcie</div>`
+      + `<div class="chip-row">` + chips.map(([key, value, cls]) =>
+        `<span class="chip ${cls}" title="${esc(key)}"><span class="chip-k">${esc(key)}</span> ${esc(value)}</span>`,
+      ).join("") + `</div>`
+      + (when ? `<div class="muted" style="font-size:11px;margin-top:6px">${esc(shortTs(when))}</div>` : "")
+      + repeats;
   }
 
   function renderKnowledgeMining(knowledge) {

@@ -15,6 +15,13 @@ module keeps three independent views:
   pending backlog, batch throughput, per-entry indexing decisions,
   supersede/retention/cache maintenance).
 
+None of those lines exist unless the plugin itself is loaded, and a log can
+cover a whole run without one. The router still says what it wired on the way
+up — the utility pipeline, the concrete plugin registrations, the semantic
+index it built and the embedding model behind it — so those shapes are read
+too, into :attr:`KnowledgeRegistry.bootstrap`, which is what the wiring panel
+falls back to when the plugin never spoke.
+
 Per-scope (repository) aggregates are derived from the lines that carry a
 scope: mined kinds, published/deduplicated events, searches by collection.
 
@@ -24,7 +31,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, deque
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from .parser import extract_timestamp
 from .hosts import parse_ts_epoch
@@ -144,6 +151,45 @@ _BUDGET_RE = re.compile(
 _WORKER_READ_FAILED_RE = re.compile(r"knowledge worker read failed: (?P<reason>.+)$")
 _PARSE_FAILED_RE = re.compile(r"agentic knowledge parse failed: (?P<reason>.+)$")
 
+# ---------------------------------------------------- what the router wired up
+_UTILITY_PIPELINE_RE = re.compile(r"utils pipeline:\s*\[(?P<plugins>[^\]]*)\]")
+_UTILITY_REGISTERED_RE = re.compile(
+    r"\[utils\] Registered utility plugin '(?P<name>[^']*)'\s+as instance '(?P<instance>[^']*)'"
+)
+_SEMANTIC_INDEX_RE = re.compile(
+    r"Index built:\s*(?P<targets>\d+) targets,\s*(?P<embeddings>\d+) total embeddings\."
+)
+_EMBEDDING_MODEL_RE = re.compile(r"Loading embedding model:\s*(?P<path>\S+)")
+_EMBEDDING_LOADED_RE = re.compile(r"Embedding model loaded successfully\.")
+_EMBEDDING_PROMPTS_RE = re.compile(
+    r"Loaded (?P<count>\d+) prompts with these keys:\s*\[(?P<keys>[^\]]*)\]"
+)
+_FAISS_RE = re.compile(r"(?:Loading|Successfully loaded) faiss with (?P<isa>\S+) support\.")
+
+# The kinds that describe the router's own start-up rather than the knowledge
+# layer, and the ones that repeat verbatim: the router logs the pipeline once
+# per registered handler, so the feed keeps the first and the counter the rest.
+BOOTSTRAP_KINDS = frozenset({
+    "utility_pipeline", "utility_registered", "semantic_index",
+    "embedding_model", "embedding_loaded", "embedding_prompts", "faiss",
+})
+
+
+def _bootstrap_view() -> Dict[str, Any]:
+    return {
+        "lines": 0,
+        "pipeline": [],
+        "pipeline_ts": "",
+        "pipeline_lines": 0,
+        "registered": [],
+        "index": None,
+        "embedding_model": "",
+        "embedding_model_ts": "",
+        "embedding_loaded": False,
+        "embedding_prompts": 0,
+        "embedding_keys": [],
+        "faiss": "",
+    }
 
 def _payload(ts: str, line: str, line_no: int, **fields) -> Dict:
     return {
@@ -155,11 +201,61 @@ def _payload(ts: str, line: str, line_no: int, **fields) -> Dict:
     }
 
 
+def _parse_bootstrap_line(line: str, ts: str, line_no: int) -> Optional[Dict]:
+    """The lines the *router* writes about what it wired, not the plugin's own.
+
+    They answer "is the knowledge/semantic layer even here" for a log that
+    contains no ``agentic knowledge`` line at all.
+    """
+    match = _UTILITY_PIPELINE_RE.search(line)
+    if match:
+        plugins = [item.strip().strip("'\"") for item in match.group("plugins").split(",") if item.strip()]
+        return _payload(ts, line, line_no, kind="utility_pipeline", plugins=plugins,
+                        message=f"potok: {', '.join(plugins)}")
+
+    match = _UTILITY_REGISTERED_RE.search(line)
+    if match:
+        name, instance = match.group("name"), match.group("instance")
+        return _payload(ts, line, line_no, kind="utility_registered",
+                        name=name, instance=instance,
+                        message=f"{name} → {instance}")
+
+    match = _SEMANTIC_INDEX_RE.search(line)
+    if match:
+        targets, embeddings = match.group("targets"), match.group("embeddings")
+        return _payload(ts, line, line_no, kind="semantic_index",
+                        targets=int(targets), embeddings=int(embeddings),
+                        message=f"indeks: {targets} cel, {embeddings} embeddingów")
+
+    match = _EMBEDDING_MODEL_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="embedding_model",
+                        path=match.group("path"), message=match.group("path"))
+
+    if _EMBEDDING_LOADED_RE.search(line):
+        return _payload(ts, line, line_no, kind="embedding_loaded",
+                        message="model embeddingów wczytany")
+
+    match = _EMBEDDING_PROMPTS_RE.search(line)
+    if match:
+        keys = _kind_list(match.group("keys"))
+        return _payload(ts, line, line_no, kind="embedding_prompts",
+                        count=int(match.group("count")), keys=keys,
+                        message=f"{match.group('count')} promptów: {', '.join(keys[:8])}")
+
+    match = _FAISS_RE.search(line)
+    if match:
+        return _payload(ts, line, line_no, kind="faiss", isa=match.group("isa"),
+                        message=f"faiss z wsparciem {match.group('isa')}")
+
+    return None
+
+
 def _kind_list(value: str) -> List[str]:
     value = (value or "").strip().strip("[]()")
     if not value or value == "-":
         return []
-    return [k for k in (part.strip() for part in value.split(",")) if k]
+    return [k.strip().strip("'\"") for k in (part.strip() for part in value.split(",")) if k.strip()]
 
 
 def parse_knowledge_line(line: str, line_no: int = 0) -> Optional[Dict]:
@@ -168,7 +264,8 @@ def parse_knowledge_line(line: str, line_no: int = 0) -> Optional[Dict]:
     ``kind`` values: ``wired`` (plugin), ``request``/``mined``/``search``/
     ``write_skipped``/``publish_incomplete`` (request path), ``worker``/
     ``entry``/``maintenance`` (worker process), ``failure`` (any other
-    warning/error from the layer).
+    warning/error from the layer), and the :data:`BOOTSTRAP_KINDS` the router
+    writes about its own start-up.
     """
     ts = extract_timestamp(line)
 
@@ -176,6 +273,10 @@ def parse_knowledge_line(line: str, line_no: int = 0) -> Optional[Dict]:
     if match:
         return _payload(ts, line, line_no, kind="wired",
                         summary=match.group("summary").strip())
+
+    payload = _parse_bootstrap_line(line, ts, line_no)
+    if payload is not None:
+        return payload
 
     match = _REQUEST_RE.search(line)
     if match:
@@ -398,6 +499,9 @@ class KnowledgeRegistry:
 
     def __init__(self) -> None:
         self.wiring: Optional[Dict] = None
+        #: What the router said it wired on the way up — the wiring panel's
+        #: fallback for a log with no ``agentic knowledge`` line in it.
+        self.bootstrap: Dict[str, Any] = _bootstrap_view()
         self.plugin_requests = 0
         self.parse_failures = 0
         self.mined_events = 0
@@ -479,6 +583,59 @@ class KnowledgeRegistry:
             "reask_rerank": 0,
         })
 
+    def _ingest_bootstrap(self, payload: Dict) -> bool:
+        """Fold one router start-up line into :attr:`bootstrap`.
+
+        Returns ``True`` when the line repeated something already recorded, so
+        the caller keeps it out of the feed: the pipeline is logged once per
+        registered handler and 34 identical lines are one fact, not 34.
+        """
+        kind = payload["kind"]
+        book = self.bootstrap
+        book["lines"] += 1
+        if kind == "utility_pipeline":
+            plugins = payload.get("plugins") or []
+            if plugins and plugins != book["pipeline"]:
+                book["pipeline"] = list(plugins)
+                book["pipeline_ts"] = payload["ts"]
+                book["pipeline_lines"] = 1
+                return False
+            book["pipeline_lines"] += 1
+            return True
+        if kind == "utility_registered":
+            entry = {"name": payload["name"], "instance": payload["instance"], "ts": payload["ts"]}
+            if any(item["name"] == entry["name"] for item in book["registered"]):
+                return True
+            book["registered"].append(entry)
+            return False
+        if kind == "semantic_index":
+            book["index"] = {
+                "targets": payload["targets"],
+                "embeddings": payload["embeddings"],
+                "ts": payload["ts"],
+            }
+            return False
+        if kind == "embedding_model":
+            book["embedding_model"] = payload.get("path") or ""
+            book["embedding_model_ts"] = payload["ts"]
+            return False
+        if kind == "embedding_loaded":
+            book["embedding_loaded"] = True
+            return False
+        if kind == "embedding_prompts":
+            book["embedding_prompts"] = payload["count"]
+            book["embedding_keys"] = list(payload.get("keys") or [])
+            return False
+        if kind == "faiss":
+            isa = payload.get("isa") or ""
+            if not isa or isa == book["faiss"]:
+                # "Loading faiss with …" and "Successfully loaded faiss with …"
+                # say the same thing; the second belongs in the counter only.
+                return True
+            book["faiss"] = isa
+            return False
+        return False
+
     # -------------------------------------------------------------- ingest
     def ingest(self, line: str, line_no: int = 0) -> Optional[Dict]:
         payload = parse_knowledge_line(line, line_no=line_no)
@@ -487,6 +644,8 @@ class KnowledgeRegistry:
         self.total_lines += 1
         self._touch(payload["ts"], payload["ts_epoch"])
         kind = payload["kind"]
+        if kind in BOOTSTRAP_KINDS and self._ingest_bootstrap(payload):
+            return payload
         self.recent.appendleft({
             "ts": payload["ts"],
             "kind": kind,
@@ -723,6 +882,7 @@ class KnowledgeRegistry:
             collection_view.append(view)
         snapshot = {
             "wiring": self.wiring,
+            "bootstrap": dict(self.bootstrap),
             "plugin": {
                 "requests": self.plugin_requests,
                 "parse_failures": self.parse_failures,

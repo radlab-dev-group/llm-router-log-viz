@@ -36,6 +36,29 @@ SEARCH_FAILED = (
     "2026-12-01 10:00:07,100 WARNING ...sse: knowledge search failed (kb_repo-api) "
     "after 5002 ms: TimeoutError"
 )
+# ------------------------------------------------- what the router wired itself
+UTILITY_PIPELINE = (
+    "2026-12-01 09:57:06,100 DEBUG ep: llm-router utils pipeline: "
+    "['agentic_routing_codex', 'agentic_routing_claude_code']"
+)
+UTILITY_REGISTERED_CODEX = (
+    "2026-12-01 09:57:06,200 INFO ep: [utils] Registered utility plugin "
+    "'agentic_routing_codex' as instance 'CodexRoutingPlugin'"
+)
+UTILITY_REGISTERED_CLAUDE = (
+    "2026-12-01 09:57:06,300 INFO ep: [utils] Registered utility plugin "
+    "'agentic_routing_claude_code' as instance 'ClaudeCodeRoutingPlugin'"
+)
+SEMANTIC_INDEX = "2026-12-01 09:57:06,400 INFO ep: Index built: 6 targets, 175 total embeddings."
+EMBEDDING_MODEL = (
+    "2026-12-01 09:57:06,500 INFO ep: Loading embedding model: /models/google/embeddinggemma-300m"
+)
+EMBEDDING_LOADED = "2026-12-01 09:57:06,600 INFO ep: Embedding model loaded successfully."
+EMBEDDING_PROMPTS = (
+    "2026-12-01 09:57:06,700 INFO st: Loaded 14 prompts with these keys: "
+    "['query', 'document', 'BitextMining']"
+)
+FAISS_LOADED = "2026-12-01 09:57:06,800 INFO faiss.loader: Loading faiss with AVX2 support."
 WORKER_STARTED = (
     "2026-12-01 10:00:08,100 INFO worker: knowledge worker started "
     "(group=kb consumer=host-1 stream=kb:events)"
@@ -299,3 +322,53 @@ def test_dashboard_state_feeds_knowledge():
     assert snapshot["knowledge"]["worker"]["batches"] == 1
     # Snapshot payloads stay compact: full feeds live behind /api/knowledge.
     assert "entries" not in snapshot["knowledge"]
+
+
+# --------------------------------------------------------------- bootstrap view
+def test_router_startup_lines_are_knowledge_evidence():
+    assert parse_knowledge_line(UTILITY_PIPELINE)["plugins"] == [
+        "agentic_routing_codex", "agentic_routing_claude_code",
+    ]
+    assert parse_knowledge_line(UTILITY_REGISTERED_CODEX)["instance"] == "CodexRoutingPlugin"
+    assert parse_knowledge_line(SEMANTIC_INDEX)["embeddings"] == 175
+    assert parse_knowledge_line(EMBEDDING_MODEL)["path"].endswith("embeddinggemma-300m")
+    assert parse_knowledge_line(EMBEDDING_LOADED)["kind"] == "embedding_loaded"
+    assert parse_knowledge_line(EMBEDDING_PROMPTS)["keys"] == ["query", "document", "BitextMining"]
+    assert parse_knowledge_line(FAISS_LOADED)["isa"] == "AVX2"
+
+
+def test_bootstrap_fills_what_the_plugin_never_said():
+    snap = registry_with([
+        UTILITY_PIPELINE, UTILITY_PIPELINE, UTILITY_REGISTERED_CODEX,
+        UTILITY_REGISTERED_CLAUDE, SEMANTIC_INDEX, EMBEDDING_MODEL,
+        EMBEDDING_LOADED, EMBEDDING_PROMPTS, FAISS_LOADED,
+    ]).snapshot()
+    boot = snap["bootstrap"]
+    assert boot["pipeline"] == ["agentic_routing_codex", "agentic_routing_claude_code"]
+    assert [item["name"] for item in boot["registered"]] == [
+        "agentic_routing_codex", "agentic_routing_claude_code",
+    ]
+    assert (boot["index"]["targets"], boot["index"]["embeddings"]) == (6, 175)
+    assert boot["embedding_loaded"] is True
+    assert boot["embedding_prompts"] == 14
+    assert boot["faiss"] == "AVX2"
+    # The pipeline is logged once per handler; the feed keeps one of the nine.
+    assert boot["pipeline_lines"] == 2
+    assert boot["lines"] == 9
+
+
+def test_a_repeated_pipeline_line_does_not_flood_the_feed():
+    registry = registry_with([UTILITY_PIPELINE] * 5 + [REQUEST])
+    kinds = [item["kind"] for item in registry.snapshot(detailed=True)["recent"]]
+    assert kinds.count("utility_pipeline") == 1
+    assert "request" in kinds
+
+
+def test_bootstrap_is_empty_until_the_router_says_something():
+    boot = registry_with([WIRED, REQUEST]).snapshot()["bootstrap"]
+    assert boot == {
+        "lines": 0, "pipeline": [], "pipeline_ts": "", "pipeline_lines": 0,
+        "registered": [], "index": None, "embedding_model": "",
+        "embedding_model_ts": "", "embedding_loaded": False,
+        "embedding_prompts": 0, "embedding_keys": [], "faiss": "",
+    }

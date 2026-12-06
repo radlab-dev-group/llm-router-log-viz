@@ -1660,6 +1660,21 @@
   // =============================================================== diagnostics
   // diagnostics tab: everything the router logs about itself going wrong.
   const DIAG_FETCH_MS = 2500;
+  // What the router says about the machine it landed on, as `what` -> label and
+  // chip colour. None of these lines is about a request, and every one of them
+  // is written once per boot -- which is exactly why a feed of incidents misses
+  // them: the config is accepted without being checked, the embedding model was
+  // built by a newer library than the one loading it, the vector index has no
+  // instruction set, and the Redis the load balancer keeps its slots in does
+  // not resolve.
+  const DIAG_ENV_FACTS = [
+    ["config_schema", "schema configu", "chip-warn"],
+    ["st_version", "sentence-transformers", "chip-warn"],
+    ["st_model", "model embeddingów", ""],
+    ["faiss", "faiss", ""],
+    ["metrics", "metryki", ""],
+    ["redis_connect", "redis", "chip-bad"],
+  ];
   let diagnosticsViewDirty = false;
   let diagnosticsDetail = null;
   let lastDiagnosticsFetch = 0;
@@ -1741,11 +1756,20 @@
     const bootChips = [
       byWhat.boot ? ["rozruchy", byWhat.boot.count, ""] : null,
       byWhat.start_failed ? ["nie wystartował", byWhat.start_failed.count, "chip-bad"] : null,
-      byWhat.redis ? ["Redis", byWhat.redis.count, "chip-bad"] : null,
+      byWhat.redis ? ["bufory Redis", byWhat.redis.count, "chip-bad"] : null,
+      byWhat.redis_connect ? ["redis connect", byWhat.redis_connect.count, "chip-bad"] : null,
       byWhat.semantic_disabled
         ? ["semantyka", byWhat.semantic_disabled.text || "off", "chip-warn"]
         : null,
     ].filter(Boolean);
+    const envRows = DIAG_ENV_FACTS
+      .filter(([what]) => byWhat[what])
+      .map(([what, label, cls]) => {
+        const item = byWhat[what];
+        return `<div class="kv-row"><span class="k">${esc(label)}</span>`
+          + `<span class="chip ${cls}" title="${esc(item.text)}">${esc(item.text)}`
+          + `${item.count > 1 ? ` ×${item.count}` : ""}</span></div>`;
+      });
     diagStartupEl.innerHTML = `
       <div class="section-label">konfiguracja</div>
       ${config.version ? `<div class="kv-row"><span class="k">wersja</span><span class="mono">${esc(config.version)}</span></div>` : ""}
@@ -1756,10 +1780,14 @@
         : ""}
       ${config.index ? `<div class="kv-row"><span class="k">indeks</span><span>${esc(config.index.targets)} cel / ${esc(config.index.embeddings)} embeddingów</span></div>` : ""}
       ${config.embedding_model ? `<div class="kv-row"><span class="k">embedding</span><span class="mono" title="${esc(config.embedding_model)}">${esc(config.embedding_model.split("/").pop())}</span></div>` : ""}
+      ${config.gunicorn ? `<div class="kv-row"><span class="k">gunicorn</span><span class="mono">${esc(config.gunicorn)}</span></div>` : ""}
       ${config.verbose ? `<div class="kv-row" title="${esc(config.verbose)}"><span class="k">verbose</span><span class="chip chip-warn">ON — surowe parametry requestów lądują w logu</span></div>` : ""}
       <div class="kv-row"><span class="k">strategia LB</span><span class="mono">${esc(lb.strategy || "—")}</span></div>
       ${chipRow(Object.entries(lb.slot_warnings || {}).map(([kind, n]) =>
-        [kind, n, kind === "lb_strategy" ? "" : "chip-warn"]))}
+        [kind, n, kind === "lb_strategy" || kind === "lb_redis_keys" ? "" : "chip-warn"]))}
+      <div class="section-label">środowisko</div>
+      ${envRows.length ? envRows.join("")
+        : `<div class="muted" style="font-size:11px">log nie mówi nic o środowisku — zaczyna się później niż start routera</div>`}
       <div class="section-label">auth</div>
       ${chipRow([
         ["ok", auth.ok, ""],
@@ -1773,6 +1801,7 @@
         ["request failed", keepAlive.request_failed, keepAlive.request_failed ? "chip-bad" : ""],
         ["brak providera", keepAlive.provider_not_found, keepAlive.provider_not_found ? "chip-bad" : ""],
         ["zly api_type", keepAlive.unsupported_api_type, keepAlive.unsupported_api_type ? "chip-warn" : ""],
+        ["monitor", keepAlive.monitor_started, ""],
       ])}
       <div class="section-label">start serwera</div>
       ${bootChips.length ? chipRow(bootChips) : ""}

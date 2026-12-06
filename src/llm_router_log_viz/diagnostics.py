@@ -37,6 +37,24 @@ answers the adjacent questions the same log file contains — for the
     Failed to clear Redis buffers: Error -2 connecting to http://10.0.0.5:6379. ...
     Failed to start the server
 
+The rest is what the router says about the machine it landed on, all of it at
+boot and none of it about a request:
+
+.. code-block:: text
+
+    [config-schema] jsonschema is not installed; the structure of the config is not checked
+    Loading SentenceTransformer model from /models/community/google/embeddinggemma-300m
+    This model was created with Sentence Transformers version 6.1.0, but you're
+      using version 5.5.1. Consider updating to the latest version to avoid ...
+    Environment variable FAISS_OPT_LEVEL is not set, so let's pick the instruction
+      set according to the current CPU
+    [Prometheus] preparing metrics request hooks
+    [Prometheus] registering metrics request hooks
+    Error -2 connecting to http://10.0.0.5:6379. Name or service not known.
+    Removing FirstAvailableOptimNWorkersStrategy => fa_optim_nworkers_model:m:hosts from redis
+    [keep-alive-monitor] thread started
+    [keep-alive-monitor] deleting keepalive:providers:next_wakeup
+
 Everything is folded into per-subsystem counters plus a recent incident feed;
 ``snapshot()`` returns the shape the UI renders directly. Parsing is tolerant:
 unrecognised lines yield ``None``.
@@ -76,6 +94,11 @@ NOTABLE_KINDS = {
     "fallback", "chain_failure", "context_warning", "provider_retry",
     "connection_retry", "provider_error", "services_probe_failed",
     "services_config", "slot_warning", "plugin_failure",
+    # Startup lines are only counted unless their own level lets them through,
+    # and ``jsonschema is not installed`` is written at DEBUG. It is the one
+    # degradation of the lot that no level reports: the config is accepted
+    # without ever being checked against its schema.
+    "config_schema",
 }
 
 # Kinds counted by what they report rather than by family: one entry per slot
@@ -212,6 +235,31 @@ _REDIS_FAILED_RE = re.compile(r"Failed to clear Redis buffers:\s*(?P<error>.+?)\
 # -- the sentence ends with the address, dot included.
 _REDIS_URL_RE = re.compile(r"(?P<url>https?://[^\s]+)")
 _START_FAILED_RE = re.compile(r"\bFailed to start the server\b")
+# What the router says about its own environment. None of these is about a
+# request; all of them are written once per boot, and together they answer
+# "why is this router behaving the way it is" for the things no request shows:
+# an unvalidated config, an embedding model built by another version of the
+# library that loads it, a vector index without an instruction set.
+_CONFIG_SCHEMA_RE = re.compile(r"\[config-schema\]\s*(?P<text>.+?)\s*$")
+# The path ends the sentence, so the period that closes it is not part of it.
+_ST_MODEL_RE = re.compile(r"Loading SentenceTransformer model from\s*(?P<path>.+?)\s*\.?\s*$")
+_ST_VERSION_RE = re.compile(
+    r"created with Sentence Transformers version (?P<created>[\w.+%-]+),"
+    r"\s*but you're using version (?P<installed>[\w.+%-]+)\."
+)
+_FAISS_RE = re.compile(r"FAISS_OPT_LEVEL is not set")
+_METRICS_RE = re.compile(
+    r"\[Prometheus\]\s*(?P<action>preparing|registering) metrics request hooks"
+)
+# The connect error on its own, without the "Failed to clear" sentence that
+# wraps it when the strategy hits it while starting.
+_REDIS_CONNECT_RE = re.compile(
+    r"\bError (?P<code>-?\d+) connecting to\s*(?P<rest>.+?)\s*$"
+)
+_KEEP_ALIVE_MONITOR_RE = re.compile(r"\[keep-alive-monitor\]\s*(?P<text>.+?)\s*$")
+_LB_REDIS_REMOVE_RE = re.compile(
+    r"Removing (?P<strategy>\S+)\s*=>\s*(?P<key>\S+) from (?P<store>\S+)"
+)
 _STREAM_TYPE_RE = re.compile(r"Stream type:\s*(?P<kind>[A-Za-z0-9_.]+)")
 _MASKING_RE = re.compile(r"Masking mappings:\s*(?P<mappings>.+?)\s*$")
 _MEMORY_SKIP_RE = re.compile(r"Codex routing memory not written:\s*(?P<reason>.+?)\s*$")
@@ -598,6 +646,76 @@ def parse_diagnostics_line(line: str, line_no: int = 0) -> Optional[Dict]:
                       text="Failed to start the server",
                       message="serwer nie wystartował")
 
+    # ------------------------------------------------- the machine it landed on
+    match = _CONFIG_SCHEMA_RE.search(line)
+    if match:
+        text = match.group("text").strip()
+        return result(kind="startup", subsystem="startup", what="config_schema",
+                      text=text, message=f"config-schema: {text[:160]}")
+
+    match = _ST_MODEL_RE.search(line)
+    if match:
+        path = match.group("path")
+        return result(kind="startup", subsystem="startup", what="st_model",
+                      path=path, text=path,
+                      message=f"SentenceTransformers wczytał {path}")
+
+    match = _ST_VERSION_RE.search(line)
+    if match:
+        created = match.group("created")
+        installed = match.group("installed")
+        return result(kind="startup", subsystem="startup", what="st_version",
+                      created=created, installed=installed,
+                      text=f"model zbudowany {created}, biblioteka {installed}",
+                      message=f"sentence-transformers {installed}, a model "
+                              f"embeddingów zbudowany {created}")
+
+    if _FAISS_RE.search(line):
+        return result(kind="startup", subsystem="startup", what="faiss",
+                      text="FAISS_OPT_LEVEL nie ustawiony — zestaw instrukcji dobierany po CPU",
+                      message="FAISS: optymalizacja instrukcji dobierana automatycznie")
+
+    match = _METRICS_RE.search(line)
+    if match:
+        action = match.group("action")
+        return result(kind="startup", subsystem="startup", what="metrics",
+                      action=action, text=f"{action} metrics request hooks",
+                      message=f"Prometheus: {action} hooks requestów")
+
+    match = _REDIS_CONNECT_RE.search(line)
+    if match:
+        # The address and the sentence about it run together --
+        # ``http://10.0.0.5:6379. Name or service not known.`` -- so the address
+        # is lifted out and whatever is left is the reason.
+        rest = match.group("rest").strip()
+        found = _REDIS_URL_RE.search(rest)
+        url = found.group("url").rstrip(".") if found else ""
+        reason = rest
+        if found:
+            reason = (rest[:found.start()] + rest[found.end():]).strip(" .")
+        return result(kind="startup", subsystem="startup", what="redis_connect",
+                      code=match.group("code"), url=url, reason=reason,
+                      text=f"{url} — {reason}",
+                      message=f"Redis {url}: {reason[:160]}")
+
+    match = _KEEP_ALIVE_MONITOR_RE.search(line)
+    if match:
+        text = match.group("text").strip()
+        return result(kind="keep_alive", subsystem="keepalive",
+                      what="monitor_started" if "thread started" in text
+                      else ("monitor_deleted" if "deleting" in text else "monitor"),
+                      text=text, message=f"[keep-alive-monitor] {text[:160]}")
+
+    match = _LB_REDIS_REMOVE_RE.search(line)
+    if match:
+        strategy = match.group("strategy")
+        key = match.group("key")
+        store = match.group("store")
+        return result(kind="lb_redis_keys", subsystem="lb",
+                      strategy=strategy, key=key, store=store,
+                      text=f"{key} z {store}",
+                      message=f"LB: {strategy} stracił klucz {key} ({store})")
+
     match = _STREAM_TYPE_RE.search(line)
     if match:
         return result(kind="stream", subsystem="request", what=match.group("kind"),
@@ -637,6 +755,7 @@ class DiagnosticsRegistry:
         "trigger_model": "trigger_model",
         "fallback_mode": "fallback_mode",
         "embedding": "embedding_model",
+        "st_model": "embedding_loaded",
         "pipeline": "pipeline",
         "gunicorn": "gunicorn",
         "waitress": "waitress",
@@ -844,7 +963,10 @@ class DiagnosticsRegistry:
             "auth": dict(self.auth),
             "keep_alive": dict(self.keep_alive),
             "config": dict(self.config),
-            "startup": self.startup[-12:],
+            # One line per distinct fact, already de-duplicated by ``what``, so
+            # the whole list travels: cutting it to twelve dropped the
+            # configuration lines, which are the first ones a boot writes.
+            "startup": self.startup[-MAX_STARTUP:],
             "totals": {
                 "lines": self.total_lines,
                 "warn": warn_total,

@@ -167,6 +167,51 @@ REDIS_FAILED = (
     "http://192.168.100.67:6379. Name or service not known."
 )
 START_FAILED = "2026-12-06 04:49:49,712 ERROR __main__: Failed to start the server"
+# What the reinstalled router says about the machine it landed on. Every one of
+# these is verbatim from ``resouces/sample_logs_3/llm-router.log``.
+CONFIG_SCHEMA = (
+    "2026-12-06 04:56:45,952 DEBUG llm_router_api.core.config_schema: [config-schema] "
+    "jsonschema is not installed; the structure of the config is not checked [request_id=-]"
+)
+ST_MODEL = (
+    "2026-12-06 04:53:33,107 INFO sentence_transformers.base.model: Loading "
+    "SentenceTransformer model from /mnt/data2/llms/models/community/google/"
+    "embeddinggemma-2. [request_id=-]"
+)
+ST_VERSION = (
+    "2026-12-06 04:53:33,108 WARNING sentence_transformers.base.model: This model was "
+    "created with Sentence Transformers version 6.1.0, but you're using version 5.5.1. "
+    "Consider updating to the latest version to avoid potential issues. [request_id=-]"
+)
+FAISS_OPT = (
+    "2026-12-06 04:56:46,058 DEBUG faiss.loader: Environment variable FAISS_OPT_LEVEL "
+    "is not set, so let's pick the instruction set according to the current CPU [request_id=-]"
+)
+METRICS_PREPARE = (
+    "2026-12-06 04:56:49,489 INFO llm_router_api.core.metrics: "
+    "[Prometheus] preparing metrics request hooks [request_id=-]"
+)
+METRICS_REGISTER = (
+    "2026-12-06 04:56:49,490 INFO llm_router_api.core.metrics: "
+    "[Prometheus] registering metrics request hooks [request_id=-]"
+)
+REDIS_CONNECT = (
+    "2026-12-06 04:49:44,268 ERROR llm_router_api.core.lb.provider_strategy_facade: "
+    "Error -2 connecting to http://192.168.100.67:6379. Name or service not known."
+)
+LB_REDIS_REMOVE = (
+    "2026-12-06 04:56:45,977 DEBUG llm_router_api.core.lb.provider_strategy_facade: "
+    "Removing FirstAvailableOptimNWorkersStrategy => "
+    "fa_optim_nworkers_model:qwen_Qwen4_35B_A3B_Uncensored:hosts from redis"
+)
+KEEP_ALIVE_MONITOR = (
+    "2026-12-06 04:56:46,014 DEBUG llm_router_api.core.lb.provider_strategy_facade: "
+    "[keep-alive-monitor] thread started"
+)
+KEEP_ALIVE_MONITOR_DELETE = (
+    "2026-12-06 04:56:46,013 DEBUG llm_router_api.core.lb.provider_strategy_facade: "
+    "[keep-alive-monitor] deleting keepalive:providers:next_wakeup"
+)
 
 
 # ---------------------------------------------------------------- line parsing
@@ -522,6 +567,78 @@ def test_config_is_lifted_out_of_the_line_feed():
         "verbose": ("raw, UNMASKED request parameters are written to the log. "
                     "This exposes PII and must never be committed."),
     }
+
+
+def test_the_environment_the_router_landed_on():
+    """Nine lines, none of them about a request, all of them about the box."""
+    assert parse_diagnostics_line(CONFIG_SCHEMA)["what"] == "config_schema"
+    model = parse_diagnostics_line(ST_MODEL)
+    assert model["what"] == "st_model"
+    # The sentence closes with a period that is not part of the path.
+    assert model["path"] == "/mnt/data2/llms/models/community/google/embeddinggemma-2"
+    skew = parse_diagnostics_line(ST_VERSION)
+    assert skew["what"] == "st_version"
+    assert (skew["created"], skew["installed"]) == ("6.1.0", "5.5.1")
+    assert skew["level"] == "warn"
+    assert parse_diagnostics_line(FAISS_OPT)["what"] == "faiss"
+    assert parse_diagnostics_line(METRICS_PREPARE)["action"] == "preparing"
+    assert parse_diagnostics_line(METRICS_REGISTER)["action"] == "registering"
+
+
+def test_a_redis_that_does_not_resolve_is_read_twice_ways():
+    """The connect error, and the sentence that wraps it when a boot hits it."""
+    bare = parse_diagnostics_line(REDIS_CONNECT)
+    assert bare["what"] == "redis_connect"
+    assert bare["url"] == "http://192.168.100.67:6379"
+    assert bare["reason"] == "Name or service not known"
+    assert bare["code"] == "-2"
+    wrapped = parse_diagnostics_line(REDIS_FAILED)
+    assert wrapped["what"] == "redis"
+    # The wrapper is matched first, so the address is not read twice.
+    assert bare["url"] == wrapped["url"]
+
+
+def test_the_monitor_threads_and_the_keys_the_strategy_lost():
+    assert parse_diagnostics_line(KEEP_ALIVE_MONITOR)["what"] == "monitor_started"
+    assert parse_diagnostics_line(KEEP_ALIVE_MONITOR_DELETE)["what"] == "monitor_deleted"
+    removed = parse_diagnostics_line(LB_REDIS_REMOVE)
+    assert removed["kind"] == "lb_redis_keys"
+    assert removed["subsystem"] == "lb"
+    assert removed["strategy"] == "FirstAvailableOptimNWorkersStrategy"
+    assert removed["key"].endswith(":hosts")
+    assert removed["store"] == "redis"
+
+
+def test_an_unchecked_config_reaches_the_feed_at_debug_level():
+    """It is a startup line, so only ``NOTABLE_KINDS`` lets a DEBUG line past."""
+    snap = registry_with([CONFIG_SCHEMA, GUNICORN]).snapshot()
+    startup = subsystem(snap, "startup")
+    assert startup["kinds"] == {"config_schema": 1, "gunicorn": 1}
+    assert startup["warn"] == 0 and startup["error"] == 0
+    kinds = [entry["kind"] for entry in snap["incidents"]]
+    assert kinds == ["config_schema"]
+
+
+def test_the_whole_startup_list_travels_not_only_its_last_twelve():
+    """Cutting it dropped the configuration, which a boot writes first."""
+    lines = [
+        GUNICORN, VERBOSE_ON, TRIGGER_MODEL, FALLBACK_MODE, EMBEDDING, UTILITY_PIPELINE,
+        BOOT, VERSION, CONFIG_SCHEMA, ST_MODEL, ST_VERSION, FAISS_OPT,
+        METRICS_PREPARE, METRICS_REGISTER, REDIS_CONNECT, REDIS_FAILED, START_FAILED,
+        SEMANTIC_DISABLED, KEEP_ALIVE_MONITOR, KEEP_ALIVE_MONITOR_DELETE,
+    ]
+    snap = registry_with(lines).snapshot()
+    whats = {entry["what"]: entry for entry in snap["startup"]}
+    # Eighteen of the twenty lines are startup facts -- the keep-alive monitor
+    # belongs to its own subsystem -- and the two Prometheus hooks are one.
+    # One entry per fact, however often it was written, and none cut off.
+    assert len(whats) == 17
+    assert "gunicorn" in whats and "config_schema" in whats and "st_version" in whats
+    assert whats["metrics"]["count"] == 2
+    assert snap["config"]["gunicorn"] == "workers=4 threads=16 worker_class=gthread timeout=0"
+    assert snap["config"]["embedding_loaded"].endswith("embeddinggemma-2")
+    keep = subsystem(snap, "keepalive")
+    assert keep["kinds"] == {"keep_alive": 2}
 
 
 def test_verbose_banner_is_the_one_warning_that_reaches_the_feed():

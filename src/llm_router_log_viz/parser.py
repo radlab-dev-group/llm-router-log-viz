@@ -50,6 +50,26 @@ def strip_request_context(line: str) -> str:
     return _REQUEST_CONTEXT_RE.sub("", line)
 
 
+#: ``llm_router_api.endpoints.endpoint_i: {}`` -- the router logging a request
+#: whose body was empty, which is what a GET looks like from in here.
+_EMPTY_BODY_RE = re.compile(r"llm_router_api\.endpoints\.[\w]+:\s*\{\}\s*$")
+
+
+def is_empty_body_line(line: str) -> bool:
+    """True when the line is a request the router logged with **no** body.
+
+    ``endpoint_i: {}`` is one line ending in ``}``, so the block reader does not
+    open on it -- and it matches none of the shapes the correlation model knows,
+    so on its own it was dropped. Measured over ``sample_logs_3``: 18 such lines,
+    and 15 of them name a request the log also announces as ``GET v1/models``.
+    That is the reason those rows carry no host, no stream and no reply: the
+    router answers a GET itself, so no upstream is ever asked to.
+    """
+    if ": {}" not in line:
+        return False
+    return bool(_EMPTY_BODY_RE.search(strip_request_context(line)))
+
+
 def request_context_id(line: str) -> Optional[str]:
     """The request a log line belongs to, or ``None``.
 

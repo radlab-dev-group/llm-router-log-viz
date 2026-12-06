@@ -1,6 +1,8 @@
+from llm_router_log_viz.conversations import PayloadBlockReader
 from llm_router_log_viz.parser import (
     MemorySkipBuffer,
     is_codex_memory_skip_line,
+    is_empty_body_line,
     is_codex_routing_line,
     is_semantic_routing_line,
     parse_codex_routing_line,
@@ -189,3 +191,25 @@ def test_a_refusal_no_decision_follows_is_not_carried_forward():
     buffer.feed("2026-12-06 00:36:16,000 INFO x: Masking mappings: {}")
     buffer.feed(DECISION)
     assert buffer.take() == ""
+
+
+# ------------------------------------------------------------ a request with no body
+def test_a_request_logged_with_no_body_is_recognised():
+    """``endpoint_i: {}`` is one line ending in ``}``, so it is not a body."""
+    tagged = (
+        "2026-12-06 04:58:12,266 INFO llm_router_api.endpoints.endpoint_i: {} "
+        "[request_id=eae732e5031c4f86b2f6c6808d250]"
+    )
+    assert is_empty_body_line(tagged)
+    assert is_empty_body_line("2026-12-06 04:58:12,266 INFO llm_router_api.endpoints.endpoint_i: {}")
+    # Not a body line: the block reader must not open on it.
+    assert not PayloadBlockReader().is_body_line(tagged)
+    # Not every ``{}`` is a request: a registration and a decision are not.
+    assert not is_empty_body_line(
+        "2026-12-06 04:56:42,100 INFO llm_router_api.register.register: "
+        "Registered endpoint GET /v1/models (OpenAIModelsV1Handler)"
+    )
+    assert not is_empty_body_line(
+        "2026-12-06 04:54:23,638 INFO llm_router_api.endpoints.endpoint_i: Codex routing: "
+        "mode=implement source=phase model=m1 similarity=1.000 class=main"
+    )

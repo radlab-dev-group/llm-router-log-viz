@@ -1280,13 +1280,21 @@
     return String(row.endpoint || "").startsWith("GET");
   }
 
+  // And the router says so itself: `endpoint_i: {}` is a request logged with no
+  // body at all, which is what a GET looks like from in there. It is the reason
+  // such a row has no host, no stream and no reply -- not an unfinished request.
+  function isUnansweredByDesign(row) {
+    return isGet(row) || !!row.no_body;
+  }
+
   function requestRowHtml(row, peak) {
-    const get = isGet(row);
+    const quiet = isUnansweredByDesign(row);
     const tip = [
       `request routera ${row.request_id || "-"}`,
       row.endpoint && row.endpoint !== "-" ? row.endpoint : "",
       row.model && row.model !== "-" ? `model ${row.model}` : "",
       row.stream ? "strumień" : "",
+      row.no_body ? "pusty body — router zalogował `{}`" : "",
       row.config_id && row.config_id !== "-" ? `config ${row.config_id}` : "",
       row.engine && row.engine !== "-" ? `engine ${row.engine}` : "",
       row.error_type && row.error_type !== "-" ? `${row.error_type}: ${row.error_message}` : "",
@@ -1306,10 +1314,14 @@
       : dashIf(row.config_id);
     const status = row.status != null
       ? `<span class="kv"><span class="v ${row.status >= 400 ? "err" : ""}">${esc(row.status)}</span></span>`
-      : get
-        // The router serves ``GET /v1/models`` itself, so there is no upstream
-        // to log a reply for and nothing will ever close this row.
-        ? `<span class="muted" title="GET serwuje router sam — żaden upstream nie odpowiada, więc nie ma reply">brak reply</span>`
+      : quiet
+        // The router serves a GET itself, so there is no upstream to log a reply
+        // for and nothing will ever close this row.
+        ? `<span class="muted" title="${
+            isGet(row)
+              ? "GET serwuje router sam — żaden upstream nie odpowiada, więc nie ma reply"
+              : "router zalogował pusty body `{}` — nic więcej o tym requeście nie napisał"
+          }">brak reply</span>`
         : `<span class="muted">otwarty</span>`;
     let dur = `<span class="muted">—</span>`;
     if (row.duration_ms != null) {
@@ -1323,7 +1335,7 @@
     const reqId = row.request_id
       ? `<span class="mono">${esc(row.request_id.slice(0, 8))}</span>`
       : `<span class="muted">—</span>`;
-    return `<tr class="${row.status == null && !get ? "open" : ""}" title="${esc(tip)}">`
+    return `<tr class="${row.status == null && !quiet ? "open" : ""}" title="${esc(tip)}">`
       + `<td class="seq">${esc(row.seq)}</td>`
       + `<td>${esc(shortTs(row.ts))}</td>`
       + `<td>${announced}</td>`
@@ -1346,11 +1358,13 @@
     const answered = rows.filter((row) => row.status != null);
     const errors = answered.filter((row) => row.status >= 400);
     const gets = rows.filter(isGet);
-    // "bez reply" counts the rows that could have been closed and were not. A GET
-    // cannot be: the router answers it itself, so it is counted apart instead of
-    // reading as thirty-one requests still in flight.
-    const silent = rows.filter((row) => row.status == null && !isGet(row)).length;
+    // "bez reply" counts the rows that could have been closed and were not. A row
+    // the router answers itself cannot be: it either is a GET or was logged as an
+    // empty body, and both are counted apart instead of reading as thirty-one
+    // requests still in flight.
+    const silent = rows.filter((row) => row.status == null && !isUnansweredByDesign(row)).length;
     const streamed = rows.filter((row) => row.stream).length;
+    const bodyless = rows.filter((row) => row.no_body).length;
     const chips = [
       ["ogłoszone", rows.length, ""],
       ["skierowane", routed.length, ""],
@@ -1359,6 +1373,7 @@
       ["błędy", errors.length, errors.length ? "bad" : ""],
       ["GET", gets.length, ""],
       ["strumień", streamed, ""],
+      ["puste body", bodyless, ""],
     ];
     reqChipsEl.innerHTML = chips.map(([label, value, cls]) =>
       `<span class="req-chip ${cls}"><b>${esc(String(value))}</b> ${esc(label)}</span>`).join("");

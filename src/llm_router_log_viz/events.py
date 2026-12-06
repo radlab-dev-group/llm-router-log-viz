@@ -13,6 +13,7 @@ from .parser import (
     attach_semantic,
     attach_memory_skip,
     extract_timestamp,
+    is_empty_body_line,
     parse_codex_routing_line,
     parse_semantic_routing_line,
     request_context_id,
@@ -137,6 +138,9 @@ class RequestRecord:
     ts_epoch: Optional[float] = None
     model: str = "-"
     stream: bool = False
+    #: The router logged this request as ``endpoint_i: {}`` -- it had no body to
+    #: log, which is what ``GET /v1/models`` looks like from in here.
+    no_body: bool = False
     provider: str = "-"
     endpoint: str = "-"
     candidates: List[str] = field(default_factory=list)
@@ -177,6 +181,7 @@ class RequestRecord:
             "ts_epoch": self.ts_epoch,
             "model": self.model,
             "stream": self.stream,
+            "no_body": self.no_body,
             "provider": self.provider,
             "endpoint": self.endpoint,
             "candidates": list(self.candidates),
@@ -442,6 +447,37 @@ class RouterEventLog:
         self.open_request = record
         return record
 
+    def note_empty_body(
+        self,
+        request_id: str,
+        ts: str,
+        ts_epoch: Optional[float],
+    ) -> Optional[RequestRecord]:
+        """A request the router logged as ``{}``: it had no body to log.
+
+        Two cases, and the marker is what tells them apart. Fifteen of the
+        eighteen such lines of ``sample_logs_3`` name a request the log also
+        announces as ``GET v1/models``, so the record exists and only learns
+        *why* it will never be answered -- the router serves a GET itself. The
+        other three name nothing else in the whole file, so a record is made for
+        them instead of dropping the only line that mentioned them; all three sit
+        in the window of a boot that announced no endpoint line at all.
+
+        The new record does **not** take the correlation slot. A ``{}`` says
+        nothing about which request is in flight, and filling the slot with it
+        would split a POST across two records -- the mistake ``record_by_id``
+        exists to avoid.
+        """
+        record = self.record_by_id(request_id) if request_id else None
+        if record is None:
+            record = RequestRecord(seq=self._next_seq(), ts=ts, ts_epoch=ts_epoch)
+            self.requests.append(record)
+            self._named(record, request_id)
+        if not record.no_body:
+            record.no_body = True
+            self.touch(record)
+        return record
+
     def add_provider(self, provider: str) -> None:
         if self.open_request is not None and self.open_request.provider == "-":
             self.open_request.provider = provider
@@ -586,8 +622,8 @@ class RouterEventLog:
 
         Returns a ``(kind, record)`` tuple when the line touched a request
         record, with kind one of "routing", "post", "endpoint", "provider",
-        "backend", "error", "response", "semantic", "memory_skip", or ``None``
-        for lines that carry no router information.
+        "backend", "error", "response", "semantic", "memory_skip",
+        "empty_body", or ``None`` for lines that carry no router information.
         """
         # The id is lifted before the marker is stripped, because the marker is
         # the only place it is written.
@@ -617,6 +653,8 @@ class RouterEventLog:
 
         parsed = parse_router_line(line)
         if parsed is None:
+            if is_empty_body_line(line):
+                return "empty_body", self.note_empty_body(request_id, ts, ts_epoch)
             return None
 
         kind, payload = parsed

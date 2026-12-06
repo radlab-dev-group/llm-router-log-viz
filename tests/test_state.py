@@ -187,3 +187,72 @@ def test_a_body_without_an_id_names_no_request():
     record = state.requests.requests[0]
     assert record.request_id == ""
     assert record.stream is False
+
+
+# ------------------------------------------------- a request the router logged as {}
+def _get(request_id):
+    return (
+        "2026-12-06 04:58:12,266 DEBUG llm_router_api.endpoints.endpoint_i: "
+        f"[GET] v1/models => ['openai', 'lmstudio'] [request_id={request_id}]"
+    )
+
+
+def _empty_body(request_id):
+    return (
+        "2026-12-06 04:58:12,266 INFO llm_router_api.endpoints.endpoint_i: {} "
+        f"[request_id={request_id}]"
+    )
+
+
+def test_an_empty_body_says_why_a_get_is_never_answered():
+    """``endpoint_i: {}`` is a request with no body -- a GET, which the router
+    serves itself. 15 of the 18 such lines of ``sample_logs_3`` name one."""
+    state = DashboardState()
+    for number, line in enumerate([_get(_RID), _empty_body(_RID)], 1):
+        state.add_request_line(line, line_no=number)
+    records = state.requests.requests
+    assert len(records) == 1
+    assert records[0].endpoint == "GET v1/models"
+    assert records[0].no_body is True
+    # Told apart from a request that is genuinely still in flight, so the row
+    # reads "brak reply" instead of "otwarty".
+    assert state.snapshot()["requests"][0]["no_body"] is True
+
+
+def test_an_empty_body_that_names_nothing_still_names_a_request():
+    """Three of the eighteen name no other line in the whole log. Dropping the
+    line would drop the only trace the router left of those requests."""
+    state = DashboardState()
+    orphan = "ffffffffffffffffffffffffffffffff"
+    state.add_request_line(_empty_body(orphan), line_no=1)
+    records = state.requests.requests
+    assert len(records) == 1
+    assert records[0].request_id == orphan
+    assert records[0].no_body is True
+    assert records[0].endpoint == "-"
+    assert records[0].status is None
+
+
+def test_an_empty_body_does_not_take_the_correlation_slot():
+    """A ``{}`` says nothing about which request is in flight. If it took the
+    slot, the request it displaced would never be parked when the next POST
+    arrived, and its decision would be charged to the wrong record."""
+    state = DashboardState()
+    post = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    orphan = "ffffffffffffffffffffffffffffffff"
+    lines = [
+        "2026-12-06 04:58:13,000 INFO llm_router_api.endpoints.endpoint_i: "
+        f"[POST] v1/responses => ['openai'] [request_id={post}]",
+        _empty_body(orphan),
+        "2026-12-06 04:58:13,400 INFO llm_router_api.endpoints.endpoint_i: "
+        f"[POST] v1/responses => ['openai'] [request_id={other}]",
+    ]
+    for number, line in enumerate(lines, 1):
+        state.add_request_line(line, line_no=number)
+    records = state.requests.requests
+    assert [record.request_id for record in records] == [post, orphan, other]
+    by_id = {record.request_id: record for record in records}
+    assert by_id[orphan].no_body is True and by_id[orphan].status is None
+    # The POST that was in flight is the one parked, not the empty body.
+    assert [record.request_id for record in state.requests.pending_decisions] == [post]

@@ -440,3 +440,26 @@ def test_the_decision_goes_to_the_request_its_id_names():
     by_id = {record.request_id: record for record in log.requests}
     assert by_id[REQ_A].mode == "implement"
     assert by_id[REQ_B].mode == "git_review"
+
+
+def test_the_router_side_of_a_request_is_reachable_by_its_id():
+    """The join codex_history needs: the record, keyed by the id it is written under."""
+    log = RouterEventLog()
+    log.ingest(_post(REQ_A))
+    log.ingest(_decision(REQ_A, "implement"))
+    log.ingest(_backend(REQ_A, host="http://192.168.100.69:7000"))
+    log.ingest(_reply(REQ_A, 200))
+    log.ingest(_probe(REQ_C))
+    outcomes = log.by_request_id()
+    assert set(outcomes) == {REQ_A, REQ_C}
+    assert outcomes[REQ_A]["host"] == "http://192.168.100.69:7000"
+    assert outcomes[REQ_A]["endpoint"] == "POST v1/responses"
+    assert outcomes[REQ_A]["status"] == 200
+    assert outcomes[REQ_A]["duration_ms"] is not None
+    assert outcomes[REQ_A]["candidates"] == ["openai", "lmstudio"]
+    # A probe is a request too: announced, never answered, no host.
+    assert outcomes[REQ_C] == {
+        "endpoint": "GET v1/models", "model": "-", "provider": "-", "host": "-",
+        "config_id": "-", "engine": "-", "status": None, "duration_ms": None,
+        "candidates": ["openai"],
+    }

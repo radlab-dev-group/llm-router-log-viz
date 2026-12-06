@@ -1153,7 +1153,12 @@ class ConversationIndex:
         session["_runs"] = (session["_version"], runs)
         return runs
 
-    def _step_view(self, step: Dict, meta: Optional[Dict] = None) -> Dict:
+    def _step_view(
+        self,
+        step: Dict,
+        meta: Optional[Dict] = None,
+        outcomes: Optional[Dict[str, Dict]] = None,
+    ) -> Dict:
         decision = step.get("decision") or {}
         recorded = step.get("recorded") or {}
         return {
@@ -1171,6 +1176,11 @@ class ConversationIndex:
             # The router's number for this request: the id every line of its
             # life carries, so the request can be grepped for in the log.
             "request_id": step.get("request_id") or decision.get("request_id") or "",
+            # ... and what the router did with it, looked up by that id: the
+            # payload says what the agent asked for, this says where it went.
+            "router": (outcomes or {}).get(
+                step.get("request_id") or decision.get("request_id") or ""
+            ) or {},
             "model": step["model"],
             "n_items": step["n_items"],
             "delta": step["delta"],
@@ -1437,8 +1447,17 @@ class ConversationIndex:
                 },
             }
 
-    def conversation(self, session_id: Any) -> Optional[Dict]:
-        """Everything the timeline renders for one session."""
+    def conversation(
+        self,
+        session_id: Any,
+        outcomes: Optional[Dict[str, Dict]] = None,
+    ) -> Optional[Dict]:
+        """Everything the timeline renders for one session.
+
+        *outcomes* is ``RouterEventLog.by_request_id()``: the request records
+        live in the routing model and the steps here, so the join is made by the
+        caller that holds both.
+        """
         with self.lock:
             session = self.sessions.get(str(session_id))
             if session is None:
@@ -1450,7 +1469,7 @@ class ConversationIndex:
             return {
                 "session": compact,
                 "meta": meta,
-                "steps": [self._step_view(step, meta) for step in steps],
+                "steps": [self._step_view(step, meta, outcomes) for step in steps],
                 "runs": [
                     {**run, "start_ts": run["start_ts"], "end_ts": run["end_ts"]} for run in runs
                 ],

@@ -775,3 +775,42 @@ def test_a_session_with_no_memory_verdict_at_all_draws_nothing():
     row = index.snapshot()["sessions"][0]
     assert row["memory_unreported"] == 1
     assert index.conversation("t-1")["charts"]["memory"] == []
+
+
+# ------------------------------------------------- what the router did with it
+def test_a_step_carries_the_request_the_router_answered(tmp_path):
+    """The payload says what the agent asked for; the outcome says where it went.
+
+    The two halves are joined by the id the router writes on every line of a
+    request's life, which is why the index takes the outcomes from its caller
+    instead of looking them up: the records live in the routing model.
+    """
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate(in_flight_log().splitlines(), 1):
+        index.ingest_line(line, line_no=number)
+    assert [step["router"] for step in index.conversation("t-1")["steps"]] == [{}, {}]
+    outcomes = {
+        REQ_A: {
+            "endpoint": "POST v1/responses",
+            "host": "http://10.0.0.5:7000",
+            "config_id": "qwen3.8:27b-66:7000",
+            "engine": "llama.cpp",
+            "status": 200,
+            "duration_ms": 476.0,
+            "candidates": ["openai", "lmstudio"],
+        },
+    }
+    steps = index.conversation("t-1", outcomes=outcomes)["steps"]
+    assert steps[0]["router"]["host"] == "http://10.0.0.5:7000"
+    assert steps[0]["router"]["duration_ms"] == 476.0
+    assert steps[0]["router"]["endpoint"] == "POST v1/responses"
+    # The second request announced itself and was never answered in this log.
+    assert steps[1]["router"] == {}
+
+
+def test_an_outcome_for_a_request_that_is_not_a_step_is_dropped(tmp_path):
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate(in_flight_log().splitlines(), 1):
+        index.ingest_line(line, line_no=number)
+    steps = index.conversation("t-1", outcomes={"zz" * 16: {"host": "http://x:1"}})["steps"]
+    assert [step["router"] for step in steps] == [{}, {}]

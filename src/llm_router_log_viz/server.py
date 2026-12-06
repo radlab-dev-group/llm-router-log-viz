@@ -244,8 +244,15 @@ class AppContext:
         return snap
 
     def conversation(self, session_id: str) -> Optional[Dict]:
-        """One session: steps, runs, the reconstructed item history, charts."""
-        snap = self.state.conversations.conversation(session_id)
+        """One session: steps, runs, the reconstructed item history, charts.
+
+        The steps are rebuilt from the payloads and the request records from the
+        routing model; the id both were written under is what ties a step to the
+        request the router announced, chose a host for and answered.
+        """
+        snap = self.state.conversations.conversation(
+            session_id, outcomes=self.state.requests.by_request_id()
+        )
         if snap is None:
             return None
         snap["log_path"] = self.log_path

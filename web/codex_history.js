@@ -24,6 +24,9 @@
   const esc = (value) => LRV.esc ? LRV.esc(value) : String(value == null ? "" : value);
   const modeClass = (mode) => (LRV.modeClass ? LRV.modeClass(mode) : `mode-${mode || "unknown"}`);
   const fmtDuration = (ms) => (LRV.fmtDuration ? LRV.fmtDuration(ms) : `${Math.round((ms || 0) / 1000)}s`);
+  const fmtMs = (ms) => (LRV.fmtMs ? LRV.fmtMs(ms) : `${Math.round(ms || 0)}ms`);
+  // A request the router sat on for longer than this is worth a colour.
+  const ROUTER_SLOW_MS = 2000;
 
   const INDEX_FETCH_MS = 2500;
   const DETAIL_FETCH_MS = 3000;
@@ -754,6 +757,20 @@
     if (step.request_kind && step.request_kind !== "turn") {
       chips.push(chip(step.request_kind, "warn"));
     }
+    // What the router made of it: the host the load balancer picked and how
+    // long the request took on the router's side -- which is not the agent's
+    // wall time, and the two together say whether a slow turn was the model's
+    // or the fleet's.
+    const rt = step.router || {};
+    if (rt.host && rt.host !== "-") {
+      const host = String(rt.host).replace(/^https?:\/\//, "");
+      const slow = (rt.duration_ms || 0) >= ROUTER_SLOW_MS;
+      chips.push(chip(
+        rt.duration_ms != null ? `${host} · ${fmtMs(rt.duration_ms)}` : host,
+        slow ? "warn" : "muted",
+      ));
+    }
+    if (rt.status != null && rt.status >= 400) chips.push(chip(`http ${rt.status}`, "bad"));
     const badge = mode || gold
       ? `<span class="badge ${modeClass(mode || gold)}${gold ? " is-gold" : ""}"`
         + `${gold ? ' title="etykieta gold — router tego requestu nie route\'ował"' : ""}>${esc(mode || gold)}</span>`
@@ -842,6 +859,22 @@
       return `<i class="ctx-bar ${modeClass(point.mode)}${point.compaction ? " compaction" : ""}"
         style="height:${height}%" data-step="${point.seq}" title="${esc(title)}"></i>`;
     }).join("");
+    // The router's own measure of one request: from the moment the load
+    // balancer picked a host to the reply. The payload knows what was asked and
+    // this knows how long sitting on it took, which is the two halves of a slow
+    // turn.
+    const latency = (detail.steps || []).filter((step) => step.router && step.router.duration_ms != null);
+    const latMax = latency.reduce((max, step) => Math.max(max, step.router.duration_ms || 0), 0);
+    const latBars = latency.map((step) => {
+      const ms = step.router.duration_ms || 0;
+      const height = latMax > 0 ? Math.max(3, Math.round(100 * ms / latMax)) : 3;
+      const host = String(step.router.host || "-").replace(/^https?:\/\//, "");
+      const title = `#${step.seq} ${step.short_ts} · ${fmtMs(ms)} po stronie routera`
+        + ` · ${host} · http ${step.router.status == null ? "-" : step.router.status}`
+        + ` · ${step.mode || "brak decyzji"}`;
+      return `<i class="ctx-bar ${modeClass(step.mode)}${ms >= ROUTER_SLOW_MS ? " slow" : ""}"`
+        + ` style="height:${height}%" data-step="${step.seq}" title="${esc(title)}"></i>`;
+    }).join("");
     const row = detail.session || {};
     els.charts.innerHTML = `
       <div class="cx-chart cx-chart-wide">
@@ -849,6 +882,13 @@
           charts.context_stride > 1 ? ` · co ${charts.context_stride}. request` : ""}</div>
         <div class="cx-ctx">${bars}</div>
         <div class="cx-ctx-legend muted">wysokość = liczba itemów w requestcie · klik = skok do requesta · jasny słupek = compaction</div>
+      </div>
+      <div class="cx-chart cx-chart-wide">
+        <div class="section-label">CZAS PO STRONIE ROUTERA${
+          latMax > 0 ? ` · peak ${fmtMs(latMax)} · ${latency.length} z reply` : ""}</div>
+        <div class="cx-ctx">${latBars
+          || '<div class="cx-ctx-legend muted">żaden request z tego logu nie miał reply w logu</div>'}</div>
+        <div class="cx-ctx-legend muted">wysokość = czas od wyboru hosta do reply · jaskrawszy = powyżej ${ROUTER_SLOW_MS / 1000} s · klik = skok do requesta</div>
       </div>
       <div class="cx-chart">
         <div class="section-label">TRYB YROUTERA</div>
@@ -932,6 +972,32 @@
         "request routera",
         `<span class="mono">${esc(step.request_id)}</span>`,
       ]] : []),
+      // The other half of the same id: what the router did with the request the
+      // payload says the agent sent.
+      ...(step.router && step.router.endpoint && step.router.endpoint !== "-"
+        ? [["ogłoszony", `<span class="mono">${esc(step.router.endpoint)}</span>`]] : []),
+      ...(step.router && step.router.host && step.router.host !== "-" ? [[
+        "obsłużone przez",
+        `<span class="mono" title="${esc(step.router.host)}">${esc(String(step.router.host).replace(/^https?:\/\//, ""))}</span>`
+        + (step.router.engine ? ` <span class="muted">${esc(step.router.engine)}</span>` : ""),
+      ]] : []),
+      ...(step.router && step.router.config_id && step.router.config_id !== "-"
+        ? [[
+          "config",
+          `<span class="mono" title="${esc(step.router.config_id)}">${esc(step.router.config_id)}</span>`,
+        ]] : []),
+      ...(step.router && step.router.status != null ? [[
+        "odpowiedź routera",
+        `<span class="${step.router.status >= 400 ? "bad" : ""}">${esc(step.router.status)}</span>`
+        + (step.router.duration_ms != null
+          ? ` <span class="muted">· ${esc(fmtMs(step.router.duration_ms))} po stronie routera</span>`
+          : ""),
+      ]] : []),
+      ...(step.router && (step.router.candidates || []).length
+        ? [[
+          "kandydatów",
+          esc((step.router.candidates || []).join(", ")),
+        ]] : []),
       ...(step.request_kind ? [["typ requestu", esc(step.request_kind)]] : []),
       ...(step.window != null ? [[
         "okno kontekstu",

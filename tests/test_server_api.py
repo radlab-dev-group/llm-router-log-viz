@@ -408,3 +408,48 @@ def test_diagnostics_endpoint_returns_full_detail(tmp_path):
     assert body["totals"]["lines"] == 2
     assert body["totals"]["warn"] == 2
     assert [item["kind"] for item in body["incidents"]] == ["services_status", "fallback"]
+
+
+# ------------------------------------------------ the router's half of a session
+CX_ID = "d8c0d73d8c634ad385455d56389357d9"
+
+
+def _cx(line):
+    return f"{line} [request_id={CX_ID}]"
+
+
+CX_LOG = "\n".join([
+    _cx("2026-12-06 04:56:53,647 DEBUG llm_router_api.endpoints.endpoint_i: "
+        "[POST] v1/responses => ['openai', 'lmstudio']"),
+    _cx("2026-12-06 04:56:53,647 INFO llm_router_api.endpoints.endpoint_i: {"),
+    '  "model": "auto_codex",',
+    '  "stream": true,',
+    '  "input": []',
+    "}",
+    _cx("2026-12-06 04:56:53,648 INFO llm_router_api.endpoints.endpoint_i: "
+        "Codex routing: mode=implement source=phase model=qwen/Qwen4-35B-A3B-Uncensored "
+        "similarity=1.000 class=main reason=- evidence=- memory=- semantic=-"),
+    _cx("2026-12-06 04:56:53,700 DEBUG llm_router_api.endpoints.endpoint_i: "
+        "Request model qwen/Qwen4-35B-A3B-Uncensored with config id: "
+        "qwen3.4:35b-a3b-atomicchat-uncensored-66:7000 [llama.cpp: http://192.168.100.66:7000]"),
+    '2026-12-06 04:56:54,207 DEBUG urllib3.connectionpool: '
+    'http://192.168.100.66:7000 "POST /v1/responses HTTP/1.1" 200 None',
+]) + "\n"
+
+
+def test_a_session_step_carries_the_request_the_router_answered(tmp_path):
+    """The tab reads payloads; this is the other half, joined by the router's id."""
+    with _client(tmp_path, CX_LOG) as client:
+        _wait_for(client=client)
+        sessions = client.get("/api/conversations").json()["sessions"]
+        assert sessions
+        detail = client.get(f"/api/conversation/{sessions[0]['id']}").json()
+        step = detail["steps"][0]
+        assert step["request_id"] == CX_ID
+        router = step["router"]
+        assert router["endpoint"] == "POST v1/responses"
+        assert router["host"] == "http://192.168.100.66:7000"
+        assert router["engine"] == "llama.cpp"
+        assert router["status"] == 200
+        assert router["duration_ms"] is not None
+        assert router["candidates"] == ["openai", "lmstudio"]

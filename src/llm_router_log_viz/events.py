@@ -242,6 +242,32 @@ class RouterEventLog:
             self.changes.popleft()
         return record
 
+    def by_request_id(self) -> Dict[str, Dict]:
+        """``{request_id: what the router did with it}``, for joining another view.
+
+        codex_history reads the payloads and so knows what the agent asked for;
+        this is the other half of the same request -- the endpoint it was
+        announced on, the host the load balancer picked, the config that served
+        it, the status and the time it took. The id is written on every line of
+        both halves, so the join is exact and needs no ordering.
+        """
+        out: Dict[str, Dict] = {}
+        for record in self.requests:
+            if not record.request_id:
+                continue
+            out[record.request_id] = {
+                "endpoint": record.endpoint,
+                "model": record.model,
+                "provider": record.provider,
+                "host": record.host,
+                "config_id": record.config_id,
+                "engine": record.engine,
+                "status": record.status,
+                "duration_ms": record.duration_ms,
+                "candidates": list(record.candidates),
+            }
+        return out
+
     def changed(self, revision: int) -> List[RequestRecord]:
         """The records that changed after *revision*, oldest first.
 

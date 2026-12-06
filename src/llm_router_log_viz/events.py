@@ -7,8 +7,10 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from .parser import (
+    MemorySkipBuffer,
     RoutingEvent,
     attach_semantic,
+    attach_memory_skip,
     extract_timestamp,
     parse_codex_routing_line,
     parse_semantic_routing_line,
@@ -185,6 +187,8 @@ class RouterEventLog:
     one request at a time, so ordering is
       [POST] / POST          -> open a request
       CodexRouting           -> pending semantic detail for the next decision
+      Codex routing memory   -> pending memory-skip reason for the next decision
+        not written
       Codex routing          -> attach the routing decision to the open request
       Selected provider      -> attach the provider to the open request
       Request model ...      -> attach the chosen backend (config id / engine / host)
@@ -199,6 +203,7 @@ class RouterEventLog:
     requests: List[RequestRecord] = field(default_factory=list)
     open_request: Optional[RequestRecord] = None
     pending_semantic: Optional[Dict] = None
+    pending_memory: MemorySkipBuffer = field(default_factory=MemorySkipBuffer)
     pending_decisions: List[RoutingEvent] = field(default_factory=list)
 
     def _next_seq(self) -> int:
@@ -216,6 +221,8 @@ class RouterEventLog:
     def add_routing(self, event: RoutingEvent, ts_epoch: Optional[float] = None) -> RequestRecord:
         event = attach_semantic(event, self.pending_semantic)
         self.pending_semantic = None
+        # The refusal was buffered on the line above this decision.
+        event = attach_memory_skip(event, self.pending_memory.take())
 
         if self.open_request is not None and self.open_request.routing is None:
             record = self.open_request
@@ -419,11 +426,16 @@ class RouterEventLog:
 
         Returns a ``(kind, record)`` tuple when the line touched a request
         record, with kind one of "routing", "post", "endpoint", "provider",
-        "backend", "error", "response", "semantic", or ``None`` for lines that
-        carry no router information.
+        "backend", "error", "response", "semantic", "memory_skip", or ``None``
+        for lines that carry no router information.
         """
         ts = extract_timestamp(line)
         ts_epoch = parse_ts_epoch(ts)
+
+        if self.pending_memory.feed(line):
+            # Held, not correlated: it names the memory of the decision on the
+            # next line, and that decision is what turns it into a fact.
+            return "memory_skip", self.open_request
 
         semantic = parse_semantic_routing_line(line, line_no=line_no)
         if semantic is not None:

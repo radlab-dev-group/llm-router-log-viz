@@ -5,6 +5,7 @@ from dataclasses import dataclass, asdict
 from typing import Dict, Optional
 
 CODEX_ROUTING_MARKER = "Codex routing:"
+MEMORY_SKIP_MARKER = "Codex routing memory not written"
 
 # Common log prefix timestamps: 2026-11-26 09:41:10,123 | INFO | ... or ISO-ish.
 _TIMESTAMP_RE = re.compile(
@@ -46,6 +47,9 @@ class RoutingEvent:
     runner_similarity: Optional[float] = None
     margin: Optional[float] = None
     semantic_threshold: Optional[float] = None
+    #: The reason the router refused to write the memory behind this decision,
+    #: empty when it wrote it. See :func:`parse_codex_memory_skip_line`.
+    memory_skip: str = ""
     line_no: int = 0
 
     def to_dict(self) -> Dict:
@@ -59,6 +63,70 @@ SEMANTIC_ROUTING_MARKER = "CodexRouting:"
 
 def is_codex_routing_line(line: str) -> bool:
     return CODEX_ROUTING_MARKER in line
+
+
+def is_codex_memory_skip_line(line: str) -> bool:
+    return MEMORY_SKIP_MARKER in line
+
+
+def parse_codex_memory_skip_line(line: str, line_no: int = 0) -> Optional[Dict]:
+    """Parse the line that says a routing memory was *not* written.
+
+    .. code-block:: text
+
+        Codex routing memory not written: incomparable history
+
+    It carries a reason and nothing else — no mode, no model, no request id —
+    so the decision it explains can only be found by ordering: the router
+    writes it on the line immediately above ``Codex routing:``. That is what
+    :class:`MemorySkipBuffer` is for.
+    """
+    if not is_codex_memory_skip_line(line):
+        return None
+    reason = line.split(MEMORY_SKIP_MARKER, 1)[1].strip().lstrip(":").strip()
+    return {
+        "ts": extract_timestamp(line),
+        "memory_skip": reason or "-",
+        "line_no": line_no,
+    }
+
+
+class MemorySkipBuffer:
+    """Holds the reason a routing memory was refused, for the next decision.
+
+    Three readers of the same log stream need the same pairing — the request
+    correlation in :mod:`~llm_router_log_viz.events`, and both the file scanner
+    and the live tail in :mod:`~llm_router_log_viz.conversations` — and each of
+    them reads line by line, so each of them keeps one of these.
+    """
+
+    def __init__(self) -> None:
+        self._reason = ""
+        #: Lines seen since the refusal. The router writes the refusal on the
+        #: line immediately above the decision it explains, so only ``1`` fits.
+        self._gap = 0
+
+    def feed(self, line: str) -> bool:
+        """Count one line of the stream; True when *line* was the refusal."""
+        self._gap += 1
+        parsed = parse_codex_memory_skip_line(line)
+        if parsed is None:
+            return False
+        self._reason = parsed["memory_skip"]
+        self._gap = 0
+        return True
+
+    def take(self) -> str:
+        """The reason the decision on the very next line explained, emptied.
+
+        Anything in between means the decision that was refused never reached
+        the log, and the reason would otherwise be charged to a later, unrelated
+        decision.
+        """
+        reason = self._reason if self._gap == 1 else ""
+        self._reason = ""
+        self._gap = 0
+        return reason
 
 
 _SEMANTIC_TARGET_RE = re.compile(
@@ -182,6 +250,17 @@ def attach_semantic(event: RoutingEvent, semantic: Optional[Dict]) -> RoutingEve
     event.runner_similarity = semantic.get("runner_similarity")
     event.margin = semantic.get("margin")
     event.semantic_threshold = semantic.get("semantic_threshold")
+    return event
+
+
+def attach_memory_skip(event: Optional[RoutingEvent], reason: str) -> Optional[RoutingEvent]:
+    """Record on a decision that the memory behind it was not written.
+
+    The refusal is logged on the line *above* the decision and names no request
+    of its own, so only whoever buffered it can put it here — in stream order.
+    """
+    if event is not None and reason:
+        event.memory_skip = reason
     return event
 
 

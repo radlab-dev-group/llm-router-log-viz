@@ -220,3 +220,40 @@ def test_get_models_does_not_steal_correlation_slot():
         log.ingest(line)
     assert len(log.requests) == 2
     assert log.requests[1].mode == "plan"
+
+
+# ------------------------------------------------------------ memory refusals
+MEMORY_LINE = (
+    "2026-12-06 00:36:15,713 INFO llm_router_api.endpoints.endpoint_i: "
+    "Codex routing memory not written: incomparable history"
+)
+DECISION_LINE = (
+    "2026-12-06 00:36:15,714 INFO llm_router_api.endpoints.endpoint_i: "
+    "Codex routing: mode=git_review source=phase model=qwen/Qwen4-35B-A3B-Uncensored "
+    "similarity=1.000 class=main reason=git diff evidence=command memory=conflict semantic=-"
+)
+
+
+def test_a_refused_memory_attaches_to_the_decision_below_it():
+    log = RouterEventLog()
+    kinds = [log.ingest(line)[0] for line in (MEMORY_LINE, DECISION_LINE)]
+    assert kinds == ["memory_skip", "routing"]
+    rec = log.requests[0]
+    assert rec.routing.memory == "conflict"
+    assert rec.routing.memory_skip == "incomparable history"
+    assert rec.to_dict()["routing"]["memory_skip"] == "incomparable history"
+
+
+def test_a_written_memory_leaves_the_field_empty():
+    log = RouterEventLog()
+    log.ingest(DECISION_LINE.replace("memory=conflict", "memory=hit"))
+    assert log.requests[0].routing.memory_skip == ""
+
+
+def test_a_refusal_with_no_decision_after_it_is_dropped():
+    log = RouterEventLog()
+    log.ingest(MEMORY_LINE)
+    log.ingest("2026-12-06 00:36:30,000 INFO x: CodexRouting: semantic target=review similarity=0.4 runner_up=test runner_similarity=0.3 margin=0.1")
+    log.ingest(DECISION_LINE)
+    # The refusal was never claimed, so it must not follow the reader forward.
+    assert log.requests[0].routing.memory_skip == ""

@@ -22,6 +22,10 @@ window the request belongs to, whether its history was new, which sandbox it
 ran in and -- most usefully -- the workspace it ran in, with the remote, the
 commit and whether the tree was dirty.
 
+The line below each body is the router's answer to it: a ``Codex routing:``
+decision, optionally preceded by ``Codex routing memory not written:`` naming
+the reason the memory that decision consulted refused to be written back.
+
 Only summaries live in memory: a request keeps its decision, its counters and
 the ids it carried; item texts are projected once through
 :mod:`payload_items`. The raw body behind the detail drawer is fetched on
@@ -40,7 +44,11 @@ from pathlib import Path
 from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 
 from .events import parse_ts_epoch
-from .parser import is_codex_routing_line, parse_codex_routing_line
+from .parser import (
+    MemorySkipBuffer,
+    is_codex_routing_line,
+    parse_codex_routing_line,
+)
 from .payload_items import ITEM_TEXT_CAP, clip, compact_item, session_meta
 from .events import parse_ts_epoch
 
@@ -176,6 +184,7 @@ def iter_log_records(path: Any, reader: Optional[PayloadBlockReader] = None) -> 
     was just logged above it.
     """
     reader = reader if reader is not None else PayloadBlockReader()
+    memory = MemorySkipBuffer()
     with open(path, "rb") as handle:
         number = 0
         while True:
@@ -185,14 +194,23 @@ def iter_log_records(path: Any, reader: Optional[PayloadBlockReader] = None) -> 
                 break
             number += 1
             line = raw.decode("utf-8", "replace").rstrip("\n")
+            # Fed before anything else reads the line: a refusal is claimed only
+            # by the decision on the very next one, and only the distance
+            # between them says whether that decision ever arrived.
+            memory.feed(line)
             block = reader.feed(line, line_no=number, offset=offset)
             if block is not None:
                 yield {"kind": "payload", **block}
-            elif not reader.is_body_line(line) and is_codex_routing_line(line):
-                # A `Codex routing:` line inside a body is a quote, not a decision.
+            elif not reader.is_body_line(line):
+                # A `Codex routing:` line inside a body is a quote, not a
+                # decision; the refusal above it names no request of its own.
                 decision = parse_codex_routing_line(line, line_no=number)
                 if decision is not None:
-                    yield {"kind": "decision", "decision": decision.to_dict(), "line": number, "ts": decision.ts}
+                    record = decision.to_dict()
+                    reason = memory.take()
+                    if reason:
+                        record["memory_skip"] = reason
+                    yield {"kind": "decision", "decision": record, "line": number, "ts": decision.ts}
 
 
 def _rotation_index(name: str) -> int:
@@ -292,6 +310,8 @@ def normalize_decision(raw: Optional[Dict]) -> Optional[Dict]:
         "semantic": raw.get("semantic") or None,
         "error": raw.get("error") or None,
         "gold_label": raw.get("gold_label") or None,
+        # Not a verdict: the reason the memory behind `memory` was not written.
+        "memory_skip": raw.get("memory_skip") or None,
         "ts": raw.get("ts") or None,
         "line_no": raw.get("line_no") or 0,
     }
@@ -390,6 +410,8 @@ class ConversationIndex:
         self._bodies: Deque[Tuple[str, str]] = deque()
         self._body_bytes = 0
         self._reader = PayloadBlockReader()
+        #: The refusal of a routing memory, held for the decision below it.
+        self._pending_memory = MemorySkipBuffer()
 
     # ------------------------------------------------------------- live path
     @property
@@ -404,6 +426,10 @@ class ConversationIndex:
         attaching on arrival keeps the pairing in stream order.
         """
         source = source or self.live_source
+        # Fed before anything else reads the line: a refusal of a routing memory
+        # is claimed only by the decision on the very next one, and only the
+        # distance between them says whether that decision ever arrived.
+        self._pending_memory.feed(line)
         block = self._reader.feed(line, line_no=line_no, offset=None)
         step = None
         if block is not None:
@@ -417,10 +443,15 @@ class ConversationIndex:
                     body=block["text"],
                 )
         elif not self._reader.is_body_line(line) and is_codex_routing_line(line):
-            # A `Codex routing:` line inside a body is a quote, not a decision.
+            # A `Codex routing:` line inside a body is a quote, not a decision;
+            # the refusal above it names no request of its own.
             parsed = parse_codex_routing_line(line, line_no=line_no)
             if parsed is not None:
-                self.add_decision(parsed.to_dict(), source=source)
+                record = parsed.to_dict()
+                reason = self._pending_memory.take()
+                if reason:
+                    record["memory_skip"] = reason
+                self.add_decision(record, source=source)
         return step
 
     def is_body_line(self, line: str) -> bool:
@@ -687,13 +718,25 @@ class ConversationIndex:
         elif decision.get("gold_label"):
             session["gold_counts"][decision["gold_label"]] += 1
 
+    def _count_decision(self, session: Dict, decision: Optional[Dict]) -> None:
+        """Charge one session with what a decision said, beyond its mode."""
+        self._count_modes(session, decision)
+        # The routing memory is the router's own learning: `memory` says what it
+        # found, `memory_skip` says that it refused to write what it learned.
+        if not decision:
+            return
+        if decision.get("memory"):
+            session["memory_counts"][decision["memory"]] += 1
+        if decision.get("memory_skip"):
+            session["memory_skips"][decision["memory_skip"]] += 1
+
     def _apply_decision(self, step: Dict, decision: Dict) -> None:
         step["decision"] = decision
         step["routed"] = bool(decision.get("mode"))
         session = self.sessions.get(step["session"])
         if session is None:
             return
-        self._count_modes(session, decision)
+        self._count_decision(session, decision)
 
     def add_doc(self, doc: Dict, doc_file: Optional[str] = None) -> Optional[Dict]:
         """Record one document of an exported ``codex_payload_NNN.json`` corpus."""
@@ -716,7 +759,7 @@ class ConversationIndex:
         step["routed"] = bool(doc.get("routed", step["decision"] is not None))
         session = self.sessions.get(step["session"])
         if session is not None:
-            self._count_modes(session, step["decision"])
+            self._count_decision(session, step["decision"])
         return step
 
     def _session(self, thread: str, source: str) -> Dict:
@@ -745,6 +788,10 @@ class ConversationIndex:
                 "category_counts": Counter(),
                 "exit_counts": Counter(),
                 "model_counts": Counter(),
+                # What the routing memory answered, and how often it refused to
+                # write what a turn had taught it.
+                "memory_counts": Counter(),
+                "memory_skips": Counter(),
                 "commands": 0,
                 "failed": 0,
                 "kb_running": 0,
@@ -1043,6 +1090,7 @@ class ConversationIndex:
             "memory": decision.get("memory"),
             "semantic": decision.get("semantic"),
             "gold_label": decision.get("gold_label"),
+            "memory_skip": decision.get("memory_skip"),
             "recorded_mode": recorded.get("mode"),
             "recorded_source": recorded.get("source"),
             "thread": step["thread"],
@@ -1146,6 +1194,7 @@ class ConversationIndex:
             "categories": bars(session["category_counts"], "category"),
             "exits": bars(session["exit_counts"], "code"),
             "modes": bars(session["mode_counts"], "mode"),
+            "memory": bars(session["memory_counts"], "memory"),
         }
 
     def _compact_session(self, session: Dict, steps: List[Dict]) -> Dict:
@@ -1183,6 +1232,8 @@ class ConversationIndex:
             "exits": dict(session["exit_counts"]),
             "tools": dict(session["tool_counts"]),
             "models": dict(session["model_counts"]),
+            "memory": dict(session["memory_counts"]),
+            "memory_skips": dict(session["memory_skips"]),
             "sources": [Path(name).name for name in session["sources"]],
             "source_paths": list(session["sources"]),
             "windows": len(session["window_ids"]),

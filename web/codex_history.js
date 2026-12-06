@@ -179,6 +179,17 @@
     }).join("");
   }
 
+  // The router's own learning: `memory` says what it found, and a refusal says
+  // it wrote nothing back — so `conflict 154` beside `nie zapisano 149` means
+  // the memory almost never learned from a conflict.
+  function memoryNote(row) {
+    const skips = Object.entries(row.memory_skips || {});
+    if (!skips.length) return "";
+    return `<div class="cx-ctx-legend muted">nie zapisano: ${skips
+      .map(([reason, n]) => `${esc(reason)} ×${n}`)
+      .join(", ")}</div>`;
+  }
+
   function kvRows(pairs) {
     return `<div class="cx-kv">` + pairs.filter((pair) => pair[1] != null && pair[1] !== "").map(
       ([key, value]) => `<div class="cx-kv-row"><span class="cx-kv-key">${esc(key)}</span><span class="cx-kv-val">${value}</span></div>`
@@ -557,6 +568,7 @@
           val(step.reason) && `powód ${val(step.reason)}`,
           val(step.evidence) && `dowód ${val(step.evidence)}`,
           val(step.memory) && `memory ${val(step.memory)}`,
+          val(step.memory_skip) && `pamięć niezapisana (${val(step.memory_skip)})`,
           val(step.gold_label) && `gold ${val(step.gold_label)}`,
           val(step.recorded_mode) && `zapisano ${val(step.recorded_mode)}`,
         ].filter(Boolean).join(" · ");
@@ -726,6 +738,9 @@
     if (calls) chips.push(chip(`${calls} wywołań`));
     if (failed) chips.push(chip(`${failed} ✗`, "bad"));
     if (step.has_text) chips.push(chip("json schema", "muted"));
+    // The router consulted its routing memory and refused to write what this
+    // turn taught it; the reason is in the drawer and in the tooltip.
+    if (step.memory_skip) chips.push(chip("pamięć niezapisana", "warn"));
     // What the CLI said about the request, next to what the router decided.
     if (step.window != null) chips.push(chip(`okno ${step.window}`, "muted"));
     if (workspaceLabel(step)) chips.push(chip(workspaceLabel(step), "muted"));
@@ -820,6 +835,7 @@
       return `<i class="ctx-bar ${modeClass(point.mode)}${point.compaction ? " compaction" : ""}"
         style="height:${height}%" data-step="${point.seq}" title="${esc(title)}"></i>`;
     }).join("");
+    const row = detail.session || {};
     els.charts.innerHTML = `
       <div class="cx-chart cx-chart-wide">
         <div class="section-label">KONTEKST NA REQUEST (itemy)${
@@ -830,6 +846,11 @@
       <div class="cx-chart">
         <div class="section-label">TRYB YROUTERA</div>
         ${barList(charts.modes, "mode", "mode")}
+      </div>
+      <div class="cx-chart">
+        <div class="section-label">PAMIĘĆ ROUTINGU</div>
+        ${barList(charts.memory, "memory")}
+        ${memoryNote(row)}
       </div>
       <div class="cx-chart">
         <div class="section-label">NARZĘDZIA</div>
@@ -844,7 +865,6 @@
         ${barList(charts.exits, "code")}
       </div>`;
     if (els.chartsNote) {
-      const row = detail.session || {};
       els.chartsNote.textContent = `${context.length} próbek · ${row.requests || 0} requestów · peak ${row.peak_items || 0} itemów`;
     }
   }
@@ -873,6 +893,10 @@
       ["powód", esc(step.reason || "-")],
       ["dowód", esc(step.evidence || "-")],
       ["memory", esc(step.memory || "-")],
+      ...(step.memory_skip ? [[
+        "pamięć zapisana",
+        `<span class="warn">nie</span> · ${esc(step.memory_skip)}`,
+      ]] : []),
       ["semantic", esc(step.semantic || "-")],
       ["gold label", esc(step.gold_label || "-")],
       ["zapisano w logu", esc(step.recorded_mode || "-") + (step.recorded_source ? ` (${esc(step.recorded_source)})` : "")],

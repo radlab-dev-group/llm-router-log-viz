@@ -30,6 +30,7 @@ answers the adjacent questions the same log file contains — for the
     VERBOSE MODE IS ON: raw, UNMASKED request parameters are written to the log. ...
     Stream type: StreamConversion.OPENAI
     Masking mappings: {}
+    Codex routing memory not written: incomparable history
 
 Everything is folded into per-subsystem counters plus a recent incident feed;
 ``snapshot()`` returns the shape the UI renders directly. Parsing is tolerant:
@@ -70,7 +71,7 @@ NOTABLE_KINDS = {
 # problem, one per startup line, one per stream conversion, one per masking
 # shape. It is also what the feed shows, so a VERBOSE banner reads as
 # ``startup/verbose`` rather than as one more anonymous startup line.
-COUNT_BY_WHAT = {"slot_warning", "startup", "stream", "masking"}
+COUNT_BY_WHAT = {"slot_warning", "startup", "stream", "masking", "memory_skip"}
 
 # Display order / Polish labels for the subsystem panels.
 SUBSYSTEMS = (
@@ -81,6 +82,7 @@ SUBSYSTEMS = (
     ("lb", "Load balancing / sloty"),
     ("auth", "Auth"),
     ("request", "Requesty: strumień i masking"),
+    ("memory", "Pamięć routingu"),
     ("plugin", "Pluginy / guardrails"),
     ("startup", "Start serwera"),
 )
@@ -187,6 +189,7 @@ _INDEX_BUILT_RE = re.compile(
 _UTILITY_PIPELINE_RE = re.compile(r"utils pipeline:\s*\[(?P<plugins>[^\]]*)\]")
 _STREAM_TYPE_RE = re.compile(r"Stream type:\s*(?P<kind>[A-Za-z0-9_.]+)")
 _MASKING_RE = re.compile(r"Masking mappings:\s*(?P<mappings>.+?)\s*$")
+_MEMORY_SKIP_RE = re.compile(r"Codex routing memory not written:\s*(?P<reason>.+?)\s*$")
 
 # An empty mapping list is the normal case: the PII layer ran and replaced
 # nothing. Anything else is worth reading, so it is kept as text.
@@ -547,6 +550,17 @@ def parse_diagnostics_line(line: str, line_no: int = 0) -> Optional[Dict]:
                       mappings=mappings,
                       message=("masking: brak mapowań" if empty
                                else f"masking: {mappings[:120]}"))
+
+    match = _MEMORY_SKIP_RE.search(line)
+    if match:
+        # The router refused to write the memory behind one routing decision.
+        # The line names the reason and nothing else -- which request it was
+        # belongs to the decision on the next line, so that pairing is made by
+        # :func:`~llm_router_log_viz.parser.attach_memory_skip`.
+        reason = match.group("reason").strip()
+        return result(kind="memory_skip", subsystem="memory", what=reason,
+                      reason=reason,
+                      message=f"pamięć routingu niezapisana: {reason}")
 
     return None
 

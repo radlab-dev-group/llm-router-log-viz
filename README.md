@@ -128,6 +128,13 @@ The tab reads its log lines into three independent views:
 - **Keep-alive** — probe errors: `request failed`, `provider not found`,
   `unsupported api_type` (the same lines the live monitor consumes, surfaced
   here as incidents).
+- **Requesty: strumień i masking** — what the endpoint logs per call:
+  `Stream type: StreamConversion.OPENAI` and `Masking mappings: {}` (an empty
+  list means the PII layer ran and replaced nothing).
+- **Pamięć routingu** — `Codex routing memory not written: <reason>`, counted by
+  the reason: the router refused to write what a turn had taught it. Which
+  request that was is a matter of ordering, so the pairing is made in
+  `parser.py` and shown per session in `codex_history`.
 - **Pluginy** — `<Guardrail> failed to process payload: ...`.
 - **Start serwera** — `Gunicorn configuration: ...`, `Starting Waitress
   server ...`, `[AUTH] Authentication is ENABLED`.
@@ -316,7 +323,8 @@ sessions in ~5 s. The whole `codex/` corpus (841 requests, 219 MB) takes ~40 s.
   first request; the block under the reader follows the scroll.
 - **ROUTING RIBBON** — one badge per request of the selected session, coloured by
   the mode the router picked, with the full decision in its tooltip
-  (`mode · similarity · reason · evidence · memory · gold`). Click a badge to
+  (`mode · similarity · reason · evidence · memory · gold`). A request whose
+  memory was refused also carries a `pamięć niezapisana` chip. Click a badge to
   jump to that request in the timeline.
 - **TIMELINE** — turn headers (`POLECENIE`), request dividers (`#seq`, timestamp,
   mode badge, item count and `+delta`, tool calls, failures, source
@@ -328,7 +336,11 @@ sessions in ~5 s. The whole `codex/` corpus (841 requests, 219 MB) takes ~40 s.
   it. Click such a row to open that request in the drawer.
 - **CONTEXT / ACTIVITY** — context growth per request (a drop is a compaction or
   a new run), plus bar charts of routing mode, tool mix, command categories and
-  command exit codes.
+  command exit codes. **PAMIĘĆ ROUTINGU** adds the router's own learning: how
+  often its memory answered `hit` / `conflict` / `miss`, and under it how often
+  it refused to write what a turn taught it (`nie zapisano: <reason> ×N`) —
+  `conflict 154` beside `nie zapisano 149` means the memory almost never learned
+  from a conflict.
 - **DRAWER** — deep-dive on one request (its raw payload, fetched from the byte
   offset) or one item (arguments, full text, output).
 - **Tiles** — requesty, runy, tury, komendy, błędy, `czas komend` (the sum of the
@@ -387,6 +399,18 @@ and the rejected form:
 ```text
 CodexRouting: semantic match 'review' similarity=0.3627 is below threshold 0.4400
 ```
+
+The routing memory speaks once more, on the line *above* a decision, when the
+router consulted it and then refused to write what the turn had taught it:
+
+```text
+Codex routing memory not written: incomparable history
+```
+
+That line carries a reason and nothing else — no mode, no request id — so
+`MemorySkipBuffer` holds it and only the decision on the very next line claims
+it. A refusal whose decision never reached the log is dropped rather than
+charged to a later, unrelated one.
 
 ## Request correlation and sessions
 

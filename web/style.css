@@ -825,6 +825,7 @@ body:not([data-tab="codex_history"]) .status-row .meta.codex-history-only { disp
 .cx-kv-row { display: flex; gap: 10px; font-size: 12px; border-bottom: 1px dotted var(--line-soft); padding: 2px 0; }
 .cx-kv-key { flex: 0 0 150px; color: var(--fg-faint); font-family: var(--mono); font-size: 11px; }
 .cx-kv-val { flex: 1 1 auto; color: var(--fg); word-break: break-word; }
+.cx-kv-val .warn { color: var(--amber); }
 .cx-block { display: flex; flex-direction: column; gap: 4px; }
 .cx-block summary { cursor: pointer; font-family: var(--mono); font-size: 11px; color: var(--fg-dim); }
 .cx-block pre {

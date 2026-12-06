@@ -144,6 +144,10 @@ UTILITY_PIPELINE = (
 STREAM_TYPE = "2026-12-01 10:00:44,100 DEBUG ep: Stream type: StreamConversion.OPENAI"
 MASKING_EMPTY = "2026-12-01 10:00:44,200 DEBUG ep: Masking mappings: {}"
 MASKING_MAPPED = '2026-12-01 10:00:44,300 DEBUG ep: Masking mappings: {"PESEL": "<id>"}'
+MEMORY_SKIP = (
+    "2026-12-01 10:00:44,400 INFO llm_router_api.endpoints.endpoint_i: "
+    "Codex routing memory not written: incomparable history"
+)
 
 
 # ---------------------------------------------------------------- line parsing
@@ -479,3 +483,16 @@ def test_request_subsystem_counts_stream_and_masking():
     assert item is not None
     assert item["kinds"] == {"StreamConversion.OPENAI": 1, "empty": 1, "mapped": 1}
     assert item["count"] == 3
+
+
+def test_a_refused_routing_memory_is_counted_by_its_reason():
+    parsed = parse_diagnostics_line(MEMORY_SKIP)
+    assert parsed["subsystem"] == "memory"
+    assert parsed["what"] == "incomparable history"
+    other = MEMORY_SKIP.replace("incomparable history", "history was rebuilt")
+    snap = registry_with([MEMORY_SKIP, other]).snapshot()
+    item = subsystem(snap, "memory")
+    assert item["kinds"] == {"incomparable history": 1, "history was rebuilt": 1}
+    # Routine, not an incident: the level is INFO and the reason is a verdict.
+    assert item["warn"] == 0 and item["error"] == 0
+    assert not [entry for entry in snap["incidents"] if entry["subsystem"] == "memory"]

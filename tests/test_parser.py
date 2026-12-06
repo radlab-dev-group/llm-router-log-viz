@@ -1,7 +1,10 @@
 from llm_router_log_viz.parser import (
+    MemorySkipBuffer,
+    is_codex_memory_skip_line,
     is_codex_routing_line,
     is_semantic_routing_line,
     parse_codex_routing_line,
+    parse_codex_memory_skip_line,
     parse_lines,
     parse_semantic_routing_line,
 )
@@ -95,3 +98,57 @@ def test_semantic_line_is_not_a_decision():
     assert parse_codex_routing_line(line) is None
     assert is_codex_routing_line(line) is False
     assert is_semantic_routing_line(line) is True
+
+
+# ------------------------------------------------------------ memory refusals
+MEMORY_LINE = (
+    "2026-12-06 00:36:15,713 INFO llm_router_api.endpoints.endpoint_i: "
+    "Codex routing memory not written: incomparable history"
+)
+
+
+def test_a_refused_memory_is_parsed_from_its_own_line():
+    parsed = parse_codex_memory_skip_line(MEMORY_LINE, line_no=982893)
+    assert parsed is not None
+    assert parsed["memory_skip"] == "incomparable history"
+    assert parsed["ts"].startswith("2026-12-06")
+    assert parsed["line_no"] == 982893
+
+
+def test_a_refusal_is_not_a_routing_decision():
+    # Same logger, same "Codex routing" words, no decision in it.
+    assert is_codex_routing_line(MEMORY_LINE) is False
+    assert parse_codex_routing_line(MEMORY_LINE) is None
+    assert is_codex_memory_skip_line(MEMORY_LINE) is True
+    assert parse_codex_memory_skip_line("Codex routing: mode=plan memory=hit") is None
+
+
+def test_a_refusal_with_no_reason_still_counts():
+    parsed = parse_codex_memory_skip_line("Codex routing memory not written:")
+    assert parsed["memory_skip"] == "-"
+
+
+DECISION = (
+    "2026-12-06 00:36:15,714 INFO llm_router_api.endpoints.endpoint_i: "
+    "Codex routing: mode=git_review source=phase model=m similarity=1.000 "
+    "class=main reason=git diff evidence=command memory=conflict semantic=-"
+)
+
+
+def test_the_buffer_claims_a_refusal_only_on_the_next_line():
+    buffer = MemorySkipBuffer()
+    assert buffer.feed(DECISION) is False
+    assert buffer.take() == ""
+    assert buffer.feed(MEMORY_LINE) is True
+    assert buffer.feed(DECISION) is False
+    assert buffer.take() == "incomparable history"
+    # Claimed once: a later, unrelated decision must not inherit it.
+    assert buffer.take() == ""
+
+
+def test_a_refusal_no_decision_follows_is_not_carried_forward():
+    buffer = MemorySkipBuffer()
+    buffer.feed(MEMORY_LINE)
+    buffer.feed("2026-12-06 00:36:16,000 INFO x: Masking mappings: {}")
+    buffer.feed(DECISION)
+    assert buffer.take() == ""

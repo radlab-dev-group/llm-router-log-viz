@@ -482,3 +482,64 @@ def test_a_session_reports_its_windows_and_repos():
     repo = session["repos"][0]
     assert (repo["name"], repo["requests"], repo["dirty"]) == ("repo", 2, 2)
     assert repo["commits"] == ["72b47a2e0555"]
+
+
+# ------------------------------------------------------- what the memory refused
+MEMORY_SKIP = (
+    "2026-12-01 10:00:00,900 INFO llm_router_api.endpoints.endpoint_i: "
+    "Codex routing memory not written: incomparable history"
+)
+CONFLICT_DECISION = (
+    "2026-12-01 10:00:01,000 INFO llm_router_api.endpoints.endpoint_i: "
+    "Codex routing: mode=implement source=phase model=qwen/Qwen3.8-27B "
+    "similarity=0.910 class=main reason=apply patch evidence=command "
+    "memory=conflict semantic=-"
+)
+
+
+def test_a_refusal_is_charged_to_the_decision_on_the_next_line(tmp_path):
+    lines = block([], payload(BASE_ITEMS), TS1)
+    lines.append(MEMORY_SKIP)
+    lines.append(CONFLICT_DECISION)
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate(lines, 1):
+        index.ingest_line(line, line_no=number)
+
+    step = index.conversation("t-1")["steps"][0]
+    assert step["memory"] == "conflict"
+    assert step["memory_skip"] == "incomparable history"
+    session = index.snapshot()["sessions"][0]
+    assert session["memory"] == {"conflict": 1}
+    assert session["memory_skips"] == {"incomparable history": 1}
+    assert index.conversation("t-1")["charts"]["memory"] == [
+        {"memory": "conflict", "count": 1, "pct": 100.0},
+    ]
+
+
+def test_the_scanner_pairs_a_refusal_the_same_way(tmp_path):
+    lines = block([], payload(BASE_ITEMS), TS1)
+    lines.append(MEMORY_SKIP)
+    lines.append(CONFLICT_DECISION)
+    path = _write_log(tmp_path, "\n".join(lines) + "\n", "router.log")
+    decisions = [record["decision"] for record in iter_log_records(path)
+                 if record["kind"] == "decision"]
+    assert len(decisions) == 1
+    assert decisions[0]["memory"] == "conflict"
+    assert decisions[0]["memory_skip"] == "incomparable history"
+
+
+def test_a_refusal_whose_decision_never_arrived_is_not_reused(tmp_path):
+    """Measured: all 149 refusals sit one line above a decision, so the rule is
+    tight enough to say when that decision is missing instead."""
+    lines = block([], payload(BASE_ITEMS), TS1)
+    lines.append(MEMORY_SKIP)
+    lines += block([], payload(CHAIN), TS2)
+    lines.append(CONFLICT_DECISION)
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate(lines, 1):
+        index.ingest_line(line, line_no=number)
+
+    steps = index.conversation("t-1")["steps"]
+    assert [step["memory"] for step in steps] == [None, "conflict"]
+    assert [step["memory_skip"] for step in steps] == [None, None]
+    assert index.snapshot()["sessions"][0]["memory_skips"] == {}

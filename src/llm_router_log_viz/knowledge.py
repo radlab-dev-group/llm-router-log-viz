@@ -22,6 +22,18 @@ index it built and the embedding model behind it — so those shapes are read
 too, into :attr:`KnowledgeRegistry.bootstrap`, which is what the wiring panel
 falls back to when the plugin never spoke.
 
+One of those boot lines is a negative, and it is the only one that says *why*
+the tab is empty:
+
+.. code-block:: text
+
+    Codex semantic routing disabled: ValueError
+
+The classifier that would have built the index never came up, so there is no
+index, nothing to search and nothing for the routing memory to learn from. In
+`sample_logs_3` it is written by both living boots and the semantic layer of all
+129 requests is `-`.
+
 Per-scope (repository) aggregates are derived from the lines that carry a
 scope: mined kinds, published/deduplicated events, searches by collection.
 
@@ -165,6 +177,11 @@ _EMBEDDING_PROMPTS_RE = re.compile(
     r"Loaded (?P<count>\d+) prompts with these keys:\s*\[(?P<keys>[^\]]*)\]"
 )
 _FAISS_RE = re.compile(r"(?:Loading|Successfully loaded) faiss with (?P<isa>\S+) support\.")
+# The classifier the routing memory learns from, and the one thing the semantic
+# layer says about itself when it never came up. Read here as well as by the
+# diagnostics registry -- each keeps its own view of the same boot line, the way
+# `Loading embedding model:` and `Index built:` are already read by both.
+_SEMANTIC_DISABLED_RE = re.compile(r"Codex semantic routing disabled:\s*(?P<error>.+?)\s*$")
 
 # The kinds that describe the router's own start-up rather than the knowledge
 # layer, and the ones that repeat verbatim: the router logs the pipeline once
@@ -172,6 +189,7 @@ _FAISS_RE = re.compile(r"(?:Loading|Successfully loaded) faiss with (?P<isa>\S+)
 BOOTSTRAP_KINDS = frozenset({
     "utility_pipeline", "utility_registered", "semantic_index",
     "embedding_model", "embedding_loaded", "embedding_prompts", "faiss",
+    "semantic_disabled",
 })
 
 
@@ -189,6 +207,8 @@ def _bootstrap_view() -> Dict[str, Any]:
         "embedding_prompts": 0,
         "embedding_keys": [],
         "faiss": "",
+        "semantic_disabled": "",
+        "semantic_disabled_ts": "",
     }
 
 def _payload(ts: str, line: str, line_no: int, **fields) -> Dict:
@@ -247,6 +267,12 @@ def _parse_bootstrap_line(line: str, ts: str, line_no: int) -> Optional[Dict]:
     if match:
         return _payload(ts, line, line_no, kind="faiss", isa=match.group("isa"),
                         message=f"faiss z wsparciem {match.group('isa')}")
+
+    match = _SEMANTIC_DISABLED_RE.search(line)
+    if match:
+        error = match.group("error")
+        return _payload(ts, line, line_no, kind="semantic_disabled", error=error,
+                        message=f"semantyczny routing wyłączony: {error}")
 
     return None
 
@@ -636,6 +662,14 @@ class KnowledgeRegistry:
                 # say the same thing; the second belongs in the counter only.
                 return True
             book["faiss"] = isa
+            return False
+        if kind == "semantic_disabled":
+            error = payload.get("error") or ""
+            if error == book["semantic_disabled"]:
+                # Every boot that failed to load it says the same word.
+                return True
+            book["semantic_disabled"] = error
+            book["semantic_disabled_ts"] = payload["ts"]
             return False
         return False
 

@@ -59,6 +59,9 @@ EMBEDDING_PROMPTS = (
     "['query', 'document', 'BitextMining']"
 )
 FAISS_LOADED = "2026-12-01 09:57:06,800 INFO faiss.loader: Loading faiss with AVX2 support."
+SEMANTIC_DISABLED = (
+    "2026-12-01 09:57:06,900 WARNING ep: Codex semantic routing disabled: ValueError"
+)
 WORKER_STARTED = (
     "2026-12-01 10:00:08,100 INFO worker: knowledge worker started "
     "(group=kb consumer=host-1 stream=kb:events)"
@@ -335,6 +338,8 @@ def test_router_startup_lines_are_knowledge_evidence():
     assert parse_knowledge_line(EMBEDDING_LOADED)["kind"] == "embedding_loaded"
     assert parse_knowledge_line(EMBEDDING_PROMPTS)["keys"] == ["query", "document", "BitextMining"]
     assert parse_knowledge_line(FAISS_LOADED)["isa"] == "AVX2"
+    assert parse_knowledge_line(SEMANTIC_DISABLED)["kind"] == "semantic_disabled"
+    assert parse_knowledge_line(SEMANTIC_DISABLED)["error"] == "ValueError"
 
 
 def test_bootstrap_fills_what_the_plugin_never_said():
@@ -371,4 +376,29 @@ def test_bootstrap_is_empty_until_the_router_says_something():
         "registered": [], "index": None, "embedding_model": "",
         "embedding_model_ts": "", "embedding_loaded": False,
         "embedding_prompts": 0, "embedding_keys": [], "faiss": "",
+        "semantic_disabled": "", "semantic_disabled_ts": "",
     }
+
+
+# ------------------------------------------- why the tab is empty at all
+def test_the_one_boot_line_that_says_the_semantic_layer_never_came_up():
+    """Both living boots of `sample_logs_3` write it, and neither loads the model."""
+    registry = registry_with([SEMANTIC_DISABLED, EMBEDDING_MODEL, FAISS_LOADED, SEMANTIC_DISABLED])
+    snap = registry.snapshot()
+    boot = snap["bootstrap"]
+    assert boot["semantic_disabled"] == "ValueError"
+    assert boot["semantic_disabled_ts"] == "2026-12-01 09:57:06,900"
+    assert boot["embedding_loaded"] is False
+    assert boot["index"] is None
+    # The repeat is counted, not fed twice.
+    assert boot["lines"] == 4
+    kinds = [item["kind"] for item in snap["recent"]]
+    assert kinds.count("semantic_disabled") == 1
+
+
+def test_a_log_where_the_plugin_spoke_has_nothing_to_explain():
+    registry = registry_with([WIRED, REQUEST, MINED, SEMANTIC_DISABLED])
+    snap = registry.snapshot()
+    assert snap["wiring"] is not None
+    assert snap["plugin"]["requests"] == 1
+    assert snap["plugin"]["mined_events"] == 2

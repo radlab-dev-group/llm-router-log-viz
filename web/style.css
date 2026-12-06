@@ -560,6 +560,11 @@ body:not([data-tab="live_monitor"]) .status-row .meta.pool-only { display: none;
 .feed-row.lv-error .feed-msg, .feed-row.lv-error .feed-kind { color: var(--red); }
 .feed-row.lv-warn .feed-msg, .feed-row.lv-warn .feed-kind { color: var(--amber); }
 .kn-terminal, .diag-terminal { min-height: 160px; max-height: 340px; padding: 8px 12px; }
+/* Why the knowledge tab is empty: the zeros are not a measurement when the
+   plugin never wrote a line, so the reason the router itself gave is printed
+   under them rather than left to the reader. */
+.kn-silence { font-size: 11px; color: var(--fg-dim); line-height: 1.5;
+  border-left: 2px solid var(--amber-border); padding: 2px 0 2px 9px; }
 
 .diag-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; padding: 12px 14px; }
 .diag-card {

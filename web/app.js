@@ -1460,6 +1460,9 @@
     if (boot.faiss) {
       chips.push(["faiss", boot.faiss, ""]);
     }
+    if (boot.semantic_disabled) {
+      chips.push(["semantyka", `off — ${boot.semantic_disabled}`, "chip-warn"]);
+    }
     if (!chips.length) {
       knWiringEl.innerHTML = `<div class="muted" style="padding:4px 2px">brak linii `
         + `<span class="mono">agentic knowledge wired</span> — plugin nie byl zaladowany `
@@ -1478,10 +1481,34 @@
       + repeats;
   }
 
+  // Why the tab reads zero. The plugin logs nothing at all in a log that covers
+  // a whole run without it, so those zeros are not a measurement -- but the
+  // router does say what it wired on the way up, and one of those lines is a
+  // classifier that never came up. Without it there is no index, nothing to
+  // search and nothing for the routing memory to learn from.
+  function knowledgeSilence(knowledge) {
+    const boot = (knowledge && knowledge.bootstrap) || {};
+    const plugin = (knowledge && knowledge.plugin) || {};
+    const spoke = (knowledge && knowledge.wiring)
+      || plugin.requests || plugin.mined_events || plugin.mined_lines;
+    if (spoke) return "";
+    const mono = (text) => `<span class="mono">${esc(text)}</span>`;
+    const bits = [];
+    if (boot.semantic_disabled) {
+      bits.push(`klasyfikator semantyczny wyłączony: ${mono(boot.semantic_disabled)}`);
+    }
+    if (!boot.index) bits.push(`żadnego ${mono("Index built:")} w logu`);
+    if (!boot.embedding_loaded) {
+      bits.push(`${mono("Embedding model loaded successfully.")} nic nie potwierdziło`);
+    }
+    return bits.join(" · ");
+  }
+
   function renderKnowledgeMining(knowledge) {
     if (!knMiningEl) return;
     const plugin = (knowledge && knowledge.plugin) || {};
     const kinds = plugin.kinds || {};
+    const silence = knowledgeSilence(knowledge);
     const kindPairs = Object.entries(kinds).filter(([, n]) => n > 0);
     const publish = plugin.publish || {};
     knMiningEl.innerHTML = `
@@ -1491,10 +1518,11 @@
         ${statTile("linie mining", plugin.mined_lines || 0)}
         ${statTile("parse fail", plugin.parse_failures || 0, plugin.parse_failures ? "bad" : "")}
       </div>
+      ${silence ? `<div class="kn-silence">${silence}</div>` : ""}
       <div class="section-label">rodzaje dokumentow</div>
       ${kindPairs.length ? `<div class="chip-row">` + kindPairs.map(([kind, n]) =>
         `<span class="chip chip-good"><b>${n}</b> ${esc(kind)}</span>`).join("") + `</div>`
-        : `<div class="muted" style="font-size:11px">nic nie wydobeda (mining nie zwrocil zaden dokument)</div>`}
+        : `<div class="muted" style="font-size:11px">nic nie wydobedo (mining nie zwrocil zaden dokument)</div>`}
       <div class="section-label">publikacja / zapis</div>
       ${chipRow([
         ["published", publish.published, publish.published ? "chip-good" : ""],

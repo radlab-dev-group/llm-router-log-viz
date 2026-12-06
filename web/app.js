@@ -100,6 +100,8 @@
   const diagServicesEl = document.getElementById("diag-services");
   const diagStartupEl = document.getElementById("diag-startup");
   const diagFeedEl = document.getElementById("diag-feed");
+  const diagTracebacksEl = document.getElementById("diag-tracebacks");
+  const diagTraceNoteEl = document.getElementById("diag-trace-note");
   const diagSurfaceEl = document.getElementById("diag-surface");
   const diagSurfaceNoteEl = document.getElementById("diag-surface-note");
   const diagFeedNoteEl = document.getElementById("diag-feed-note");
@@ -1755,6 +1757,11 @@
     // the routing memory learns from -- ever loaded.
     const byWhat = {};
     for (const item of startup) byWhat[item.what] = item;
+    // The line that says a boot failed and the lines that say where: they carry
+    // the same timestamp, so the row can name the exception and point down.
+    const tracebacks = ((diagnostics && diagnostics.tracebacks) || {}).items || [];
+    const tracebackByTs = {};
+    for (const tb of tracebacks) if (tb.ts) tracebackByTs[tb.ts] = tb;
     const bootChips = [
       byWhat.boot ? ["rozruchy", byWhat.boot.count, ""] : null,
       byWhat.start_failed ? ["nie wystartował", byWhat.start_failed.count, "chip-bad"] : null,
@@ -1807,14 +1814,103 @@
       ])}
       <div class="section-label">start serwera</div>
       ${bootChips.length ? chipRow(bootChips) : ""}
-      ${startup.length ? startup.map((item) => `
+      ${startup.length ? startup.map((item) => {
+        const tb = tracebackByTs[item.ts];
+        const raised = tb ? ((tb.exception || {}).class || (tb.exception || {}).detail || "") : "";
+        return `
         <div class="feed-row lv-info">
           <span class="feed-ts">${esc(shortTs(item.ts))}</span>
           <span class="feed-kind">${esc(item.what)}${item.count > 1 ? ` ×${item.count}` : ""}</span>
           <span class="feed-msg">${esc(item.text)}</span>
-        </div>`).join("")
+          ${raised ? `<span class="chip chip-bad" title="traceback poniżej">→ ${esc(raised)}</span>` : ""}
+        </div>`;
+      }).join("")
         : `<div class="muted" style="font-size:11px">brak linii startu (log zaczyna sie pozniej)</div>`}
     `;
+  }
+
+  // The traceback of a record that raised. The counters above say a boot
+  // failed; these lines are the only ones that say where -- which method of the
+  // router, against which host, and whether the router's own code is in the
+  // stack at all or only the libraries it walked through on the way down.
+  const TB_WHERE = { router: "router", lib: "biblioteka", local: "lokalny" };
+
+  function tbWord(count) {
+    if (count === 1) return "traceback";
+    return count < 5 ? "tracebacks" : "tracebacków";
+  }
+
+  function tbFileName(path) {
+    const text = String(path || "");
+    const cut = text.lastIndexOf("/");
+    return cut < 0 ? text : text.slice(cut + 1);
+  }
+
+  function tbFrameHtml(frame, index) {
+    const where = frame.where || "local";
+    return `<div class="tb-frame ${where === "router" ? "own" : ""}">`
+      + `<span class="tb-frame-n">${index + 1}</span>`
+      + `<span class="tb-frame-where">${esc(TB_WHERE[where] || where)}</span>`
+      + `<span class="tb-frame-loc" title="${esc(frame.path)}">`
+      + `${esc(tbFileName(frame.path))}:${esc(frame.line)}`
+      + (frame.func ? ` <span class="tb-frame-func">${esc(frame.func)}</span>` : "")
+      + `</span>`
+      + (frame.source ? `<span class="tb-frame-src">${esc(frame.source)}</span>` : "")
+      + `</div>`;
+  }
+
+  function tbCardHtml(item) {
+    const counts = item.frame_counts || {};
+    const exception = item.exception || {};
+    const causes = item.causes || [];
+    const frames = item.frames || [];
+    const level = String(item.level || "").toLowerCase();
+    return `<article class="tb-card">
+      <div class="tb-head">
+        <span class="feed-ts">${esc(shortTs(item.ts))}</span>
+        ${levelPill(level === "error" ? "error" : level === "warn" ? "warn" : "info")}
+        <span class="tb-logger mono">${esc(item.logger || "—")}:${esc(item.line || "—")}</span>
+        <span class="tb-msg">${esc(item.message || "")}</span>
+      </div>
+      <div class="tb-exc ${exception.class ? "" : "plain"}">
+        ${exception.class ? `<span class="tb-exc-cls">${esc(exception.class)}</span> ` : ""}${esc(exception.detail || "")}
+      </div>
+      <div class="chip-row">
+        <span class="chip chip-bad"><b>${counts.router || 0}</b> ramek w routerze</span>
+        <span class="chip"><b>${counts.total || 0}</b> ramek razem</span>
+        ${counts.lib ? `<span class="chip"><b>${counts.lib}</b> w bibliotekach</span>` : ""}
+        ${item.chain > 1 ? `<span class="chip chip-warn"><b>${item.chain}</b> łańcuchy</span>` : ""}
+        ${causes.length ? `<span class="chip chip-warn" title="${esc((causes[0] || {}).detail || "")}">przyczyna ${esc((causes[0] || {}).class || "?")}</span>` : ""}
+        <span class="chip" title="linie logu, które na nie składają"><b>${item.lines || 0}</b> linii</span>
+      </div>
+      ${frames.length ? `<details class="tb-frames"${counts.router ? " open" : ""}>
+        <summary>${counts.total} ramek — ${counts.router} w kodzie routera${item.dropped_frames ? `, ${item.dropped_frames} uciętych` : ""}</summary>
+        ${frames.map(tbFrameHtml).join("")}
+      </details>` : ""}
+      ${(item.notes || []).length ? `<div class="tb-notes">${item.notes.map((note) => esc(note)).join("<br/>")}</div>` : ""}
+    </article>`;
+  }
+
+  function renderDiagTracebacks(diagnostics) {
+    if (!diagTracebacksEl) return;
+    // The frames ride with the detailed snapshot only: the delta that arrives
+    // twice a second carries the summary, and the tab fetches the rest.
+    const source = (diagnosticsDetail && diagnosticsDetail.tracebacks)
+      || (diagnostics && diagnostics.tracebacks) || {};
+    const items = source.items || [];
+    const totals = source.totals || {};
+    if (!items.length) {
+      diagTracebacksEl.innerHTML = `<div class="muted" style="font-size:11px">żaden record nie zostawił po sobie tracebacku —`
+        + ` albo log nie obejmuje startu, albo routing tylko udawał</div>`;
+      if (diagTraceNoteEl) diagTraceNoteEl.textContent = "";
+      return;
+    }
+    diagTracebacksEl.innerHTML = items.map(tbCardHtml).join("");
+    if (diagTraceNoteEl) {
+      diagTraceNoteEl.textContent = `${totals.tracebacks || 0} ${tbWord(totals.tracebacks || 0)}`
+        + ` · ${totals.lines || 0} linii logu`
+        + ` · ${totals.router_frames || 0}/${totals.frames || 0} ramek w kodzie routera`;
+    }
   }
 
   // The request ledger says which endpoints this log's traffic touched; the
@@ -1909,6 +2005,7 @@
     renderDiagSubsystems(diagnostics);
     renderDiagServices(diagnostics);
     renderDiagStartup(diagnostics);
+    renderDiagTracebacks(diagnostics);
     renderDiagSurface(diagnostics);
     renderDiagFeed(diagnostics);
   }
@@ -1924,6 +2021,7 @@
         if (!body) return;
         diagnosticsDetail = body;
         renderDiagFeed((lastState && lastState.diagnostics) || body);
+        renderDiagTracebacks((lastState && lastState.diagnostics) || body);
       })
       .catch(() => { /* keep the compact view */ });
   }

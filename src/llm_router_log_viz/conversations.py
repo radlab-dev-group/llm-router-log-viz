@@ -115,6 +115,8 @@ class PayloadBlockReader:
         self._start_ts = ""
         self._start_offset: Optional[int] = None
         self._bytes = 0
+        #: Set by the line that closed a block, for :meth:`is_body_line`.
+        self._just_closed = False
 
     @property
     def pending(self) -> bool:
@@ -126,13 +128,21 @@ class PayloadBlockReader:
         Call it with the line that was just :meth:`feed`: while a body is still
         buffered, every line it has not closed belongs to it; a line that looks
         like a log line instead made the reader *drop* the block, so that line
-        really did come from another logger.
+        really did come from another logger. The line that *closed* the block
+        belongs to it as well -- the bare ``}``, wearing the request marker the
+        router tags it with, is the last line of the body and not a log line.
 
         This matters because a body quotes whatever the agent had read: a README
         documenting the ``Codex routing:`` format, a tool output that pasted a
         log, a source file with ``mode= %s`` in it. One recorded log holds 334
-        ``Codex routing:`` lines of which 48 sit inside bodies.
+        ``Codex routing:`` lines of which 48 sit inside bodies. It also matters
+        to the readers behind the gate: of the 484 602 lines of the 2026-12-06
+        log, 480 892 are body lines, 114 are the closers and 53 are the
+        traceback of a boot that would not start.
         """
+        if self._just_closed:
+            self._just_closed = False
+            return True
         return bool(self._buffer) or _opens_body(LOG_LINE_RE.match(strip_request_context(line)))
 
     def _reset(self) -> None:
@@ -163,8 +173,10 @@ class PayloadBlockReader:
         # and ``} [request_id=...]`` is not the ``}`` the block ends on.
         line = strip_request_context(line)
         match = LOG_LINE_RE.match(line)
+        self._just_closed = False
         if self._buffer:
             if line.rstrip() == BLOCK_CLOSE:
+                self._just_closed = True
                 block = {
                     "line": self._start_line,
                     "ts": self._start_ts,

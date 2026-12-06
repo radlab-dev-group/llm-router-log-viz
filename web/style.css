@@ -594,6 +594,35 @@ body:not([data-tab="live_monitor"]) .status-row .meta.pool-only { display: none;
 .surface-seen { flex: 0 0 auto; font-family: var(--mono); font-size: 10px;
   letter-spacing: 0.05em; color: var(--mint); }
 .surface-item.unmade .surface-handler { color: var(--amber); }
+/* The traceback of a record that raised: the message line it was written
+   under, the exception, and the frames -- the router's own highlighted, so a
+   stack of twenty frames through redis is read as two lines of code. */
+.tb-card { border: 1px solid var(--line); border-radius: var(--r); padding: 11px 12px;
+  background: linear-gradient(180deg, rgba(18,26,36,0.7), rgba(10,14,20,0.6));
+  display: flex; flex-direction: column; gap: 8px; }
+.tb-card + .tb-card { margin-top: 12px; }
+.tb-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-family: var(--mono); font-size: 11px; }
+.tb-logger { color: var(--fg-faint); }
+.tb-msg { color: var(--fg-strong); font-weight: 600; font-family: var(--sans); font-size: 12px; }
+.tb-exc { font-family: var(--mono); font-size: 12px; color: var(--fg-dim);
+  border-left: 2px solid var(--red-border); padding: 2px 0 2px 9px; word-break: break-word; }
+.tb-exc.plain { border-left-color: var(--line); }
+.tb-exc-cls { color: var(--red); }
+.tb-frames { font-family: var(--mono); font-size: 11px; }
+.tb-frames > summary { cursor: pointer; color: var(--fg-faint); padding: 2px 0; }
+.tb-frames > summary:hover { color: var(--fg-dim); }
+.tb-frame { display: grid; grid-template-columns: 26px 62px minmax(0, auto) minmax(0, 1fr);
+  gap: 8px; align-items: baseline; padding: 1px 0;
+  border-bottom: 1px solid rgba(255,255,255,0.03); }
+.tb-frame-n { color: var(--fg-faint); text-align: right; }
+.tb-frame-where { color: var(--fg-faint); font-size: 10px; letter-spacing: 0.05em;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tb-frame.own .tb-frame-where { color: var(--red); }
+.tb-frame.own .tb-frame-loc { color: var(--fg-strong); }
+.tb-frame-loc { color: var(--fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tb-frame-func { color: var(--purple); }
+.tb-frame-src { color: var(--fg-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tb-notes { font-family: var(--mono); font-size: 11px; color: var(--fg-faint); word-break: break-word; }
 .diag-host { border-top: 1px solid var(--line-soft); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
 .diag-host-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .diag-host-name { font-size: 12px; color: var(--fg-strong); overflow: hidden; text-overflow: ellipsis; }

@@ -80,6 +80,22 @@ place that says how many times it did: a log holding three boots, one of which
 died on an unreachable Redis, reads ``boot ×3`` next to one ``start_failed``
 and one ``redis`` -- and the ``Codex semantic routing disabled`` WARNING is
 what explains a whole file of decisions reading ``semantic=-``.
+
+None of those shapes carries a timestamp in the middle of it, and that is the
+limit of every line-shaped reader here: Python writes the *traceback* of a
+record under the record, on lines of its own.
+
+.. code-block:: text
+
+    Traceback (most recent call last):
+      File "/mnt/data2/.../llm_router_api/rest_api.py", line 176, in main
+    redis.exceptions.ConnectionError: Error -2 connecting to http://10.0.0.5:6379.
+
+So :class:`~llm_router_log_viz.tracebacks.TracebackReader` reads the lines
+nobody else claims and :attr:`DiagnosticsRegistry.tracebacks` keeps what they
+said: the counters above say one boot failed, these say it failed in
+``redis_based_interface._clear_buffers``, against a Redis whose name did not
+resolve, having already failed once as ``socket.gaierror`` underneath it.
 """
 from __future__ import annotations
 
@@ -89,6 +105,7 @@ from typing import Any, Dict, List, Optional
 
 from .parser import extract_timestamp, strip_request_context
 from .hosts import parse_ts_epoch
+from .tracebacks import TracebackReader
 
 MAX_INCIDENTS = 200
 # How many feed lines travel with the SSE snapshot (the full 200 stay behind
@@ -817,6 +834,9 @@ class DiagnosticsRegistry:
         # times the auto-loader instantiated it.
         self.endpoints: Dict[str, Dict] = {}
         self.handlers: Counter = Counter()
+        # One more reader of the same stream, and the only one that reads the
+        # lines *between* two records: the traceback of a record that raised.
+        self.tracebacks = TracebackReader()
         self.incidents: List[Dict] = []
         self.total_lines = 0
         self.first_ts = ""
@@ -934,6 +954,10 @@ class DiagnosticsRegistry:
 
     # ------------------------------------------------------------------ ingest
     def ingest(self, line: str, line_no: int = 0) -> Optional[Dict]:
+        # Fed before anything else looks at the line: a traceback is written
+        # under its record and carries no timestamp of its own, so it can only
+        # be read by whoever sees the lines nobody else claims.
+        self.tracebacks.feed(line, line_no=line_no)
         payload = parse_diagnostics_line(line, line_no=line_no)
         if payload is None:
             return None
@@ -1059,6 +1083,9 @@ class DiagnosticsRegistry:
             # the whole list travels: cutting it to twelve dropped the
             # configuration lines, which are the first ones a boot writes.
             "startup": self.startup[-MAX_STARTUP:],
+            # And where the router died: the counters say one of the boots
+            # failed, these lines say in which method and against which host.
+            "tracebacks": self.tracebacks.snapshot(detailed=detailed),
             "totals": {
                 "lines": self.total_lines,
                 "warn": warn_total,

@@ -41,10 +41,11 @@ def test_mode_sequence_covers_every_ordered_pair():
 
 def test_full_graph_fills_every_node_and_edge(tmp_path):
     log = tmp_path / "full-graph.log"
-    log.write_text(_log_text(), encoding="utf-8")
+    text = _log_text()
+    log.write_text(text, encoding="utf-8")
     app = _app(log)
     with TestClient(app) as client:
-        state = _wait_for(client, lambda s: s["total_events"] > 0)
+        state = _wait_for_read(client, text)
 
     counts = {n["id"]: n["count"] for n in state["nodes"]}
     assert set(counts) >= set(_generator().MODES)
@@ -56,10 +57,11 @@ def test_full_graph_fills_every_node_and_edge(tmp_path):
 
 def test_full_graph_history_is_replayable(tmp_path):
     log = tmp_path / "full-graph.log"
-    log.write_text(_log_text(), encoding="utf-8")
+    text = _log_text()
+    log.write_text(text, encoding="utf-8")
     app = _app(log)
     with TestClient(app) as client:
-        state = _wait_for(client, lambda s: s["total_events"] > 0)
+        state = _wait_for_read(client, text)
         history = client.get("/api/events").json()
         # One session holds the whole walk: decision timestamps are 1 s apart,
         # well under the 120 s default session gap.
@@ -75,6 +77,19 @@ def _app(log: Path):
     from llm_router_log_viz.server import create_app
 
     return create_app(str(log), follow=False, read_from_start=True, poll_interval=0.05)
+
+
+def _wait_for_read(client, text: str, timeout: float = 10.0) -> dict:
+    """Poll until the watcher has read *every* line of the fixture.
+
+    One request is four lines — POST, decision, backend, reply — so waiting for
+    the first decision is not waiting for the read: a state that already has an
+    event can still be missing the backend and reply behind it, and the graph
+    edges or the per-event ``host`` / ``duration_ms`` were asserted against
+    exactly that half-ingested snapshot. The fixture is a fixed file, so "read"
+    is knowable: it is the line count.
+    """
+    return _wait_for(client, lambda s: s["cursor"]["raw"] == len(text.splitlines()), timeout)
 
 
 def _wait_for(client, predicate, timeout: float = 5.0) -> dict:

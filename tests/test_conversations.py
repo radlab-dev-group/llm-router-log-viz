@@ -7,8 +7,10 @@ from llm_router_log_viz.conversations import (
     ConversationIndex,
     PayloadBlockReader,
     collect_log_files,
+    find_block,
     iter_log_records,
     normalize_decision,
+    read_block_at,
 )
 from llm_router_log_viz.parser import parse_codex_routing_line as parse_routing_line
 
@@ -814,3 +816,46 @@ def test_an_outcome_for_a_request_that_is_not_a_step_is_dropped(tmp_path):
         index.ingest_line(line, line_no=number)
     steps = index.conversation("t-1", outcomes={"zz" * 16: {"host": "http://x:1"}})["steps"]
     assert [step["router"] for step in steps] == [{}, {}]
+
+
+# ------------------------------------------------------------- reading a body back
+def _deep_log(tmp_path):
+    """A log whose first body starts past the 20 000th line."""
+    filler = [
+        f"2026-12-01 10:00:00,000 INFO llm_router_api.endpoints.endpoint_i: filler {i}"
+        for i in range(20_010)
+    ]
+    body = block([], payload(BASE_ITEMS), TS1)
+    opener = len(filler) + 1
+    path = _write_log(tmp_path, "\n".join(filler + body) + "\n", "router.log")
+    return path, opener
+
+
+def test_a_body_logged_past_the_twenty_thousandth_line_is_found(tmp_path):
+    """The rescan cap counted *lines*, not blocks, and a body is 5 000 lines long.
+
+    Of the 114 requests `sample_logs_3` logs, the drawer could reassemble the
+    first one and answered ``payload niedostępny`` for the other 113.
+    """
+    path, opener = _deep_log(tmp_path)
+    found = find_block(path, opener)
+    assert found is not None
+    assert found["line"] == opener
+    assert len(json.loads(found["text"])["input"]) == 3
+    # A line inside the body is not the start of one.
+    assert find_block(path, opener + 2) is None
+    # ... and neither is a line the file does not have.
+    assert find_block(path, 10_000_000) is None
+
+
+def test_read_block_at_is_not_stopped_by_the_line_number_it_is_given(tmp_path):
+    """It seeks, so the line it is told about must not end the walk."""
+    path, opener = _deep_log(tmp_path)
+    with open(path, "rb") as handle:
+        for _ in range(opener - 1):
+            handle.readline()
+        offset = handle.tell()
+    found = read_block_at(path, offset, line_no=opener)
+    assert found is not None
+    assert found["line"] == opener
+    assert len(json.loads(found["text"])["input"]) == 3

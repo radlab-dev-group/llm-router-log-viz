@@ -77,9 +77,12 @@ RUN_PRUNE_TOLERANCE = 8
 MAX_STEP_IDS = 1000
 MAX_CONTEXT_POINTS = 160
 MAX_DECISION_BACKLOOK = 64
-MAX_RESCAN_BLOCKS = 20000
 BLOCK_MAX_LINES = 200_000
 BLOCK_MAX_BYTES = 24 * 1024 * 1024
+#: How many *lines* one rescan may read. It is not a count of blocks: a body of
+#: 5 000 lines is one block, and the walk that looks for it has to cross every
+#: line above it. So this is the reader's own cap on how long a body may be.
+MAX_RESCAN_LINES = BLOCK_MAX_LINES
 AUX_MODES = ("aux_title", "compaction")
 #: The header the Codex CLI fills with a JSON description of the turn; the
 #: router flattens request headers into ``client_metadata``, so it arrives as
@@ -287,12 +290,19 @@ def _loads_body(text: str) -> Optional[Dict]:
 
 
 def read_block_at(path: Any, offset: int, line_no: int = 1) -> Optional[Dict]:
-    """The request body that starts at ``offset`` in *path* (None if unreadable)."""
+    """The request body that starts at ``offset`` in *path* (None if unreadable).
+
+    A seek, so this is the fast route: the walk that fills the index from a
+    corpus knows the byte every body was read at, and the drawer goes straight
+    back to it. A live tail knows line numbers only, and that is the route
+    :func:`find_block` is for.
+    """
     reader = PayloadBlockReader()
     with open(path, "rb") as handle:
         handle.seek(int(offset))
-        number = line_no - 1
-        while number < MAX_RESCAN_BLOCKS:
+        number = int(line_no) - 1
+        limit = number + MAX_RESCAN_LINES
+        while number < limit:
             raw = handle.readline()
             if not raw:
                 break
@@ -306,18 +316,40 @@ def read_block_at(path: Any, offset: int, line_no: int = 1) -> Optional[Dict]:
 
 
 def find_block(path: Any, line_no: int) -> Optional[Dict]:
-    """The request body logged at line *line_no*, found by walking the file."""
+    """The request body logged at line *line_no*, found by walking the file.
+
+    Two walks: the first to the line the body is logged at -- which is the only
+    bound this one needs, because a body of 5 000 lines starts every 5 000 lines
+    and the file says where each of them is -- and the second to read the body
+    itself, however long it is.
+
+    It used to stop after ``MAX_RESCAN_BLOCKS`` *lines*, a cap written as though
+    it counted blocks. A body runs to 5 000 lines, so 20 000 lines reached the
+    fourth body of a log and no further: of the 114 requests ``sample_logs_3``
+    logs the drawer could reassemble **one**, and the other 113 answered
+    ``payload niedostępny`` -- from the one place the raw body is shown.
+    """
     reader = PayloadBlockReader()
+    target = int(line_no)
     with open(path, "rb") as handle:
         number = 0
-        while number < MAX_RESCAN_BLOCKS:
+        while number < target - 1:
             raw = handle.readline()
             if not raw:
-                break
+                return None
+            number += 1
+            reader.feed(raw.decode("utf-8", "replace").rstrip("\n"), line_no=number)
+        limit = target - 1 + MAX_RESCAN_LINES
+        while number < limit:
+            raw = handle.readline()
+            if not raw:
+                return None
             number += 1
             block = reader.feed(raw.decode("utf-8", "replace").rstrip("\n"), line_no=number)
-            if block is not None and block["line"] == line_no:
-                return block
+            if block is not None:
+                # A block that opened above the line asked for means that line is
+                # inside somebody else's body, not the start of one.
+                return block if block["line"] == target else None
     return None
 
 

@@ -169,3 +169,47 @@ def test_a_crlf_terminator_leaves_no_carriage_return(tmp_path: Path):
     finally:
         watcher.stop()
     assert [line for _, line in seen] == ["raz", "dwa"]
+
+
+# ------------------------------------------------------------------ the end
+def test_a_log_that_is_not_followed_announces_that_it_is_finished(tmp_path: Path):
+    """Whatever block the file ended inside can only be closed once the file is
+    known to be finished -- which for ``follow=False`` is when it is drained."""
+    log = tmp_path / "router.log"
+    log.write_text("line1\nline2\n", encoding="utf-8")
+    seen, on_line = _collector()
+    done: list = []
+
+    watcher = LogWatcher(
+        str(log), on_line=on_line, poll_interval=0.05, follow=False,
+        on_done=lambda: done.append(len(seen)),
+    )
+    watcher.start()
+    watcher._thread.join(timeout=3)
+    assert [line for _, line in seen] == ["line1", "line2"]
+    # Once, and after the last line -- not on the first poll of an empty file.
+    assert done == [2]
+    time.sleep(0.2)
+    assert done == [2]
+
+
+def test_a_log_that_is_followed_does_not(tmp_path: Path):
+    """A block closed on a poll boundary would be split by the lines that arrive
+    after it, so a tail never says it is finished."""
+    log = tmp_path / "router.log"
+    log.write_text("line1\n", encoding="utf-8")
+    seen, on_line = _collector()
+    done: list = []
+
+    watcher = LogWatcher(
+        str(log), on_line=on_line, poll_interval=0.05, follow=True,
+        on_done=lambda: done.append(len(seen)),
+    )
+    watcher.start()
+    try:
+        time.sleep(0.3)
+        assert [line for _, line in seen] == ["line1"]
+        assert watcher.initial_read_done.is_set()
+        assert done == []
+    finally:
+        watcher.stop()

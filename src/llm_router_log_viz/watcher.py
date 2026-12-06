@@ -48,9 +48,13 @@ class LogWatcher:
         read_from_start: bool = True,
         follow: bool = True,
         chunk_bytes: int = CHUNK_BYTES,
+        on_done: Optional[Callable[[], None]] = None,
     ) -> None:
         self.path = path
         self.on_line = on_line
+        #: Called once when a ``follow=False`` read has drained the file: the log
+        #: is finished there, so whatever block it ended inside can be closed.
+        self.on_done = on_done
         self.poll_interval = poll_interval
         self.read_from_start = read_from_start
         self.follow = follow
@@ -117,6 +121,8 @@ class LogWatcher:
                 if not self.initial_read_done.is_set() and st.st_size <= offset:
                     self.initial_read_done.set()
                     if not self.follow:
+                        if self.on_done is not None:
+                            self.on_done()
                         return
             except FileNotFoundError:
                 # File may be rotated; wait for it to reappear.

@@ -473,3 +473,27 @@ def test_the_line_accounting_travels_with_both_views(tmp_path):
         assert view["unclaimed"] == 1
         assert "asyncio" in view["unclaimed_samples"][0]
         assert client.get("/api/diagnostics").json()["lines"] == view
+
+
+def test_a_log_that_ends_inside_a_traceback_still_has_it_read(tmp_path):
+    """A block ends on the record *below* it, so a log that ends with a traceback
+    would never have had it read -- the watcher now says the file is finished."""
+    log = tmp_path / "router.log"
+    log.write_text("\n".join([
+        "2026-12-06 04:49:49,712 ERROR __main__: Failed to start the server",
+        "Traceback (most recent call last):",
+        '  File "/x/y.py", line 1, in main',
+        "    run()",
+        "socket.gaierror: [Errno -2] Name or service not known",
+    ]) + "\n", encoding="utf-8")
+    app = create_app(str(log), follow=False, read_from_start=True, poll_interval=0.05)
+    with TestClient(app) as client:
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            totals = client.get("/api/diagnostics").json()["tracebacks"]["totals"]
+            if totals["tracebacks"]:
+                break
+            time.sleep(0.05)
+        assert totals["tracebacks"] == 1
+        assert totals["lines"] == 4
+        assert totals["unclaimed"] == 0

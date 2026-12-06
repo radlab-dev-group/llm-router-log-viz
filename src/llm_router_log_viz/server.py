@@ -284,6 +284,7 @@ class AppContext:
             poll_interval=self.poll_interval,
             read_from_start=self.read_from_start,
             follow=self.follow,
+            on_done=self.end_of_log,
         )
         self.watcher.start()
         self.start_scan()
@@ -306,6 +307,21 @@ class AppContext:
                 index.scan(self.conversations_path, progress=True)
 
         threading.Thread(target=run, name="conversation-scan", daemon=True).start()
+
+    def end_of_log(self) -> None:
+        """Close the block a finished log ended inside.
+
+        A traceback is only parsed once the record above it is followed by the
+        *next* record -- that is what ends the block -- so a log that ends with
+        one would never have it read. With ``--no-follow`` the file is finished,
+        so the block can be closed here instead of waiting for a line that will
+        not come. A log that is still being followed waits: a block closed on a
+        poll boundary would be split by the lines that arrive after it.
+        """
+        with self.condition:
+            self.state.diagnostics.tracebacks.flush()
+            self.version += 1
+            self.condition.notify_all()
 
     def stop(self) -> None:
         if self.watcher:

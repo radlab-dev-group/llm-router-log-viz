@@ -14,6 +14,7 @@ from .parser import (
     extract_timestamp,
     parse_codex_routing_line,
     parse_semantic_routing_line,
+    request_context_id,
     strip_request_context,
 )
 
@@ -136,6 +137,9 @@ class RequestRecord:
     config_id: str = "-"
     engine: str = "-"
     host: str = "-"
+    #: The router's own id for this request, which every line of its life
+    #: carries -- so the reply can be matched to it instead of guessed at.
+    request_id: str = ""
     backend_ts: str = ""
     backend_ts_epoch: Optional[float] = None
     routing: Optional[RoutingEvent] = None
@@ -168,6 +172,7 @@ class RequestRecord:
             "config_id": self.config_id,
             "engine": self.engine,
             "host": self.host,
+            "request_id": self.request_id,
             "status": self.status,
             "duration_ms": self.duration_ms,
             "error_type": self.error_type,
@@ -219,11 +224,18 @@ class RouterEventLog:
         """
         return self.requests[-1].seq if self.requests else 0
 
-    def add_routing(self, event: RoutingEvent, ts_epoch: Optional[float] = None) -> RequestRecord:
+    def add_routing(
+        self,
+        event: RoutingEvent,
+        ts_epoch: Optional[float] = None,
+        request_id: str = "",
+    ) -> RequestRecord:
         event = attach_semantic(event, self.pending_semantic)
         self.pending_semantic = None
         # The refusal was buffered on the line above this decision.
         event = attach_memory_skip(event, self.pending_memory.take())
+        if request_id:
+            event.request_id = request_id
 
         if self.open_request is not None and self.open_request.routing is None:
             record = self.open_request
@@ -232,7 +244,7 @@ class RouterEventLog:
                 record.ts = event.ts
             if record.ts_epoch is None:
                 record.ts_epoch = ts_epoch
-            return record
+            return self._named(record, request_id)
 
         # No open request slot. If earlier decisions are queued (their
         # responses were still in flight), fill the oldest one: its reply is
@@ -247,7 +259,7 @@ class RouterEventLog:
             if record.provider == "-":
                 record.provider = "-"
             self.open_request = record
-            return record
+            return self._named(record, request_id)
 
         record = RequestRecord(
             seq=self._next_seq(),
@@ -258,9 +270,29 @@ class RouterEventLog:
         )
         self.requests.append(record)
         self.open_request = record
+        return self._named(record, request_id)
+
+    @staticmethod
+    def _named(record: RequestRecord, request_id: str) -> RequestRecord:
+        """The record under the router's own id for it.
+
+        Every line of one request's life carries that id -- the ``[POST]`` that
+        opened it, the body logged under it, the decision, the backend chosen
+        and the urllib3 reply that closed it -- so naming the record here is
+        what lets the reply find its request instead of the next free slot.
+        """
+        if request_id and not record.request_id:
+            record.request_id = request_id
         return record
 
-    def add_post(self, ts: str, ts_epoch: Optional[float], model: str, stream: bool) -> RequestRecord:
+    def add_post(
+        self,
+        ts: str,
+        ts_epoch: Optional[float],
+        model: str,
+        stream: bool,
+        request_id: str = "",
+    ) -> RequestRecord:
         record = RequestRecord(seq=self._next_seq(), ts=ts, ts_epoch=ts_epoch, model=model, stream=stream)
         self.requests.append(record)
         if self.open_request is not None and self.open_request.routing is None:
@@ -269,7 +301,7 @@ class RouterEventLog:
             # so the next decision can fill it once a slot frees up.
             self.pending_decisions.append(self.open_request)
         self.open_request = record
-        return record
+        return self._named(record, request_id)
 
     def add_endpoint(
         self,
@@ -278,6 +310,7 @@ class RouterEventLog:
         method: str,
         path: str,
         candidates: List[str],
+        request_id: str = "",
     ) -> Optional[RequestRecord]:
         """Register a client request announced as ``[POST] v1/responses => [...]``.
 
@@ -294,6 +327,10 @@ class RouterEventLog:
             candidates=candidates,
         )
         self.requests.append(record)
+        # Named before the GET shortcut below: the router numbers an
+        # announcement like every other line of the request's life, so a probe
+        # is still a request the log can be grepped for by.
+        self._named(record, request_id)
         if method == "GET":
             return record
         if self.open_request is not None and self.open_request.routing is None:
@@ -371,8 +408,9 @@ class RouterEventLog:
         status: Optional[int],
         duration_ms: Optional[float] = None,
         url: Optional[str] = None,
+        request_id: str = "",
     ) -> Optional[RequestRecord]:
-        record = self._match_response(url)
+        record = self._match_response(url, request_id=request_id)
         if record is None:
             return None
         if not record.ts:
@@ -389,15 +427,24 @@ class RouterEventLog:
         self.open_request = None
         return record
 
-    def _match_response(self, url: Optional[str]) -> Optional[RequestRecord]:
+    def _match_response(
+        self, url: Optional[str], request_id: str = ""
+    ) -> Optional[RequestRecord]:
         """Pick the open record an upstream reply belongs to.
 
-        With concurrent requests, the reply names the backend host it came
-        from; match that against the record's chosen host before falling back
-        to the most recently opened request.
+        First the id: the router tags the reply with the request it answers,
+        which beats any guess. With concurrent requests that have no id to
+        match on, the reply names the backend host it came from; match that
+        against the record's chosen host, then fall back to the most recently
+        opened request.
         """
         candidates = [self.open_request] if self.open_request else []
         candidates.extend(self.requests)
+        if request_id:
+            for record in reversed(candidates):
+                if record.status is None and record.request_id == request_id:
+                    self.open_request = record
+                    return record
         if url:
             for record in reversed(candidates):
                 if record.status is None and record.host == url:
@@ -430,6 +477,9 @@ class RouterEventLog:
         "backend", "error", "response", "semantic", "memory_skip", or ``None``
         for lines that carry no router information.
         """
+        # The id is lifted before the marker is stripped, because the marker is
+        # the only place it is written.
+        request_id = request_context_id(line) or ""
         # The router's request marker is lifted before the line is matched: the
         # upstream reply is recognised by where its ``200`` ends the line, and
         # the last field of a decision must not turn into the marker.
@@ -449,7 +499,9 @@ class RouterEventLog:
 
         routing = parse_codex_routing_line(line, line_no=line_no)
         if routing is not None:
-            return "routing", self.add_routing(routing, ts_epoch=ts_epoch)
+            return "routing", self.add_routing(
+                routing, ts_epoch=ts_epoch, request_id=request_id
+            )
 
         parsed = parse_router_line(line)
         if parsed is None:
@@ -457,10 +509,13 @@ class RouterEventLog:
 
         kind, payload = parsed
         if kind == "post":
-            return kind, self.add_post(ts, ts_epoch, payload["model"], payload["stream"])
+            return kind, self.add_post(
+                ts, ts_epoch, payload["model"], payload["stream"], request_id=request_id
+            )
         if kind == "endpoint":
             return kind, self.add_endpoint(
-                ts, ts_epoch, payload["method"], payload["path"], payload["candidates"]
+                ts, ts_epoch, payload["method"], payload["path"], payload["candidates"],
+                request_id=request_id,
             )
         if kind == "provider":
             self.add_provider(payload["provider"])
@@ -479,7 +534,8 @@ class RouterEventLog:
             return kind, record
         if kind == "response":
             record = self.add_response(
-                ts, ts_epoch, payload["status"], payload["duration_ms"], url=payload.get("url")
+                ts, ts_epoch, payload["status"], payload["duration_ms"],
+                url=payload.get("url"), request_id=request_id,
             )
             return kind, record
         return None

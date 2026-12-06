@@ -42,12 +42,29 @@ KNOWN_MODES = [
 #: correlation matches as ``"POST ... HTTP/1.1" 200``. So it comes off at the
 #: front of every reader that reads a value to the end of the line --
 #: :func:`strip_request_context` -- before any of them looks at it.
-_REQUEST_CONTEXT_RE = re.compile(r"[ \t]*\[request_id=[^\]\s]*\][ \t]*$")
+_REQUEST_CONTEXT_RE = re.compile(r"[ \t]*\[request_id=(?P<request_id>[^\]\s]*)\][ \t]*$")
 
 
 def strip_request_context(line: str) -> str:
     """*line* with the router's trailing request marker taken off."""
     return _REQUEST_CONTEXT_RE.sub("", line)
+
+
+def request_context_id(line: str) -> Optional[str]:
+    """The request a log line belongs to, or ``None``.
+
+    ``[request_id=-]`` is the router saying the line was written outside a
+    request, which means the same as no marker at all. Anything else is the id
+    the whole life of one request shares: the ``[POST]`` that opened it, the
+    body logged under it, the ``Codex routing:`` decision, the backend chosen
+    and the urllib3 reply that closed it. On the measured log all 98 replies
+    carry the id of one of the 114 decisions, so the reply no longer has to be
+    matched to a request by the order the lines arrived in.
+    """
+    match = _REQUEST_CONTEXT_RE.search(line)
+    if match is None:
+        return None
+    return match.group("request_id") if match.group("request_id") not in ("", "-") else None
 
 
 @dataclass
@@ -72,6 +89,10 @@ class RoutingEvent:
     #: The reason the router refused to write the memory behind this decision,
     #: empty when it wrote it. See :func:`parse_codex_memory_skip_line`.
     memory_skip: str = ""
+    #: The router's own id for the request this decision answered, empty when
+    #: the line carried none. Set by :meth:`RouterEventLog.add_routing`, which
+    #: is where the id is lifted off the line.
+    request_id: str = ""
     line_no: int = 0
 
     def to_dict(self) -> Dict:

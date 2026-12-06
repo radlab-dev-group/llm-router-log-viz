@@ -7,6 +7,7 @@ from llm_router_log_viz.parser import (
     parse_codex_memory_skip_line,
     parse_lines,
     parse_semantic_routing_line,
+    request_context_id,
     strip_request_context,
 )
 
@@ -28,6 +29,22 @@ def test_strip_request_context_takes_the_router_marker_off():
     assert strip_request_context("2026-12-06 04:54:23,638 INFO llm_router_api: noise") == (
         "2026-12-06 04:54:23,638 INFO llm_router_api: noise"
     )
+
+
+def test_request_context_id_names_the_request_a_line_belongs_to():
+    """The same marker read for what it says, not only for what it hides."""
+    assert request_context_id("} [request_id=d8c0d73d8c634ad385455d56389357d9]") == (
+        "d8c0d73d8c634ad385455d56389357d9"
+    )
+    assert request_context_id(
+        "2026-12-06 04:54:23,638 INFO x: Codex routing: mode=implement semantic=- "
+        "[request_id=d8c0d73d8c634ad385455d56389357d9]"
+    ) == "d8c0d73d8c634ad385455d56389357d9"
+    # A dash means the line was written outside a request, which is the same as
+    # no marker at all -- not an id of its own.
+    assert request_context_id('... "GET / HTTP/1.1" 200 1508 [request_id=-]') is None
+    assert request_context_id("} [request_id=]") is None
+    assert request_context_id("2026-12-06 04:54:23,638 INFO llm_router_api: noise") is None
 
 
 def test_parse_real_codex_routing_line():

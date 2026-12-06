@@ -257,3 +257,101 @@ def test_a_refusal_with_no_decision_after_it_is_dropped():
     log.ingest(DECISION_LINE)
     # The refusal was never claimed, so it must not follow the reader forward.
     assert log.requests[0].routing.memory_skip == ""
+
+
+# --------------------------------------------------------- the router's own id
+# The router numbers every line it writes about one request with the same id:
+# the ``[POST]`` that announced it, the body logged under it, the decision, the
+# backend it picked and the urllib3 reply that closed it. Lines written outside
+# a request say so with ``[request_id=-]``.
+REQ_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+REQ_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+REQ_C = "cccccccccccccccccccccccccccccccc"
+
+
+def _post(request_id):
+    return (
+        "2026-12-06 04:56:53,647 DEBUG llm_router_api.endpoints.endpoint_i: "
+        f"[POST] v1/responses => ['openai', 'lmstudio'] [request_id={request_id}]"
+    )
+
+
+def _probe(request_id):
+    return (
+        "2026-12-06 04:58:12,266 DEBUG llm_router_api.endpoints.endpoint_i: "
+        f"[GET] v1/models => ['openai'] [request_id={request_id}]"
+    )
+
+
+def _decision(request_id, mode):
+    return (
+        "2026-12-06 04:56:53,648 DEBUG llm_router_api.endpoints.endpoint_i: "
+        "Codex routing: mode=" + mode + " source=phase model=qwen/Qwen4-35B-A3B-Uncensored "
+        "similarity=1.000 class=main reason=- evidence=- memory=- semantic=- "
+        f"[request_id={request_id}]"
+    )
+
+
+def _reply(request_id, status):
+    return (
+        "2026-12-06 04:56:54,207 DEBUG urllib3.connectionpool: "
+        'http://192.168.100.66:7000 "POST /v1/responses HTTP/1.1" '
+        f"{status} None [request_id={request_id}]"
+    )
+
+
+def test_the_router_id_names_the_request_and_the_decision_below_it():
+    log = RouterEventLog()
+    log.ingest(_post(REQ_A))
+    log.ingest(_decision(REQ_A, "implement"))
+    record = log.requests[0]
+    assert record.request_id == REQ_A
+    assert record.routing.request_id == REQ_A
+    # Both shapes reach the API: the record and the decision it carries.
+    assert record.to_dict()["request_id"] == REQ_A
+    assert record.to_dict()["routing"]["request_id"] == REQ_A
+
+
+def test_a_probe_is_named_too_but_does_not_take_the_slot():
+    log = RouterEventLog()
+    log.ingest(_probe(REQ_C))
+    assert log.open_request is None
+    log.ingest(_post(REQ_A))
+    log.ingest(_decision(REQ_A, "implement"))
+    assert [record.request_id for record in log.requests] == [REQ_C, REQ_A]
+
+
+def test_a_reply_is_matched_to_its_request_by_id_not_by_order():
+    """Three requests in flight, and the replies come back out of order.
+
+    The reply names the request it answers. Matching by arrival order instead
+    hands each reply to whichever request was opened last, which here rotates
+    the verdicts: 500 onto the newest request and 200 onto the two older ones.
+    """
+    log = RouterEventLog()
+    lines = []
+    for request_id, mode in ((REQ_A, "implement"), (REQ_B, "git_review"), (REQ_C, "test")):
+        lines += [_post(request_id), _decision(request_id, mode)]
+    lines += [_reply(REQ_A, 500), _reply(REQ_B, 200), _reply(REQ_C, 200)]
+    for line in lines:
+        log.ingest(line)
+    by_id = {record.request_id: record for record in log.requests}
+    assert by_id[REQ_A].status == 500 and by_id[REQ_A].mode == "implement"
+    assert by_id[REQ_B].status == 200 and by_id[REQ_B].mode == "git_review"
+    assert by_id[REQ_C].status == 200
+
+
+def test_a_line_written_outside_a_request_names_no_request():
+    """A dash is the router saying the line was written outside a request."""
+    log = RouterEventLog()
+    log.ingest(_post(REQ_A))
+    log.ingest(_decision(REQ_A, "implement"))
+    log.ingest(
+        "2026-12-06 04:56:54,900 DEBUG urllib3.connectionpool: "
+        'http://192.168.100.66:7000 "POST /v1/responses HTTP/1.1" 200 None [request_id=-]'
+    )
+    record = log.requests[0]
+    # No id to go by, so the reply is matched the old way -- and the request
+    # keeps the id it was announced under.
+    assert record.request_id == REQ_A
+    assert record.status == 200

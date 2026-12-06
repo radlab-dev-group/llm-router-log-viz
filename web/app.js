@@ -304,13 +304,20 @@
     const host = ev.host
       ? ` <span class="kv"><span class="k">host</span>=<span class="v">${esc(ev.host.replace(/^https?:\/\//, ""))}</span></span>`
       : "";
+    // The router numbers every line of one request's life with the same id --
+    // the ``[POST]`` that opened it, its body, this decision, the backend and
+    // the reply that closed it -- so host=/http=/dur= below belong to this id
+    // and not to whatever line came next.
+    const reqId = ev.request_id
+      ? ` <span class="kv" title="request routera ${esc(ev.request_id)}"><span class="k">req</span>=<span class="v">${esc(ev.request_id.slice(0, 8))}</span></span>`
+      : "";
     const rest = [
       `<span class="kv"><span class="k">source</span>=<span class="v src">${esc(ev.source)}</span></span>`,
       `<span class="kv"><span class="k">class</span>=<span class="v cls">${esc(ev.class || ev.request_class || "-")}</span></span>`,
       `<span class="kv"><span class="k">model</span>=<span class="v model">${esc(ev.model)}</span></span>`,
       `<span class="kv"><span class="k">sim</span>=<span class="v">${ev.similarity == null ? "-" : Number(ev.similarity).toFixed(3)}</span></span>`,
     ].join(" ");
-    return `<div class="log-line codex">${session}${ts}${mode} ${rest}${host}${status}${latency}</div>`;
+    return `<div class="log-line codex">${session}${ts}${mode} ${rest}${reqId}${host}${status}${latency}</div>`;
   }
 
   function trimDom(el) {
@@ -350,7 +357,7 @@
     const source = events && events.length ? events : clientEvents;
     const rows = source.slice(-30).reverse();
     timelineBodyEl.innerHTML = rows.map(ev => `
-      <tr>
+      <tr${ev.request_id ? ` title="request routera ${esc(ev.request_id)}"` : ""}>
         <td>${esc(shortTs(ev.ts))}</td>
         <td><span class="badge ${modeClass(ev.mode)}">${esc(ev.mode)}</span></td>
         <td>${esc(ev.source || "-")}</td>

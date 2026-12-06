@@ -113,6 +113,14 @@ class PayloadBlockReader:
         self.blocks = 0
         self.dropped = 0
         self.truncated = 0
+        #: How the file is made: the log line that opened a body, the lines that
+        #: sat inside it and the ``}`` that closed it. Kept because the rest of
+        #: the log is accounted for against them -- of 484 602 lines of
+        #: ``sample_logs_3``, 114 opened a body, 480 892 sat inside one and 114
+        #: closed it.
+        self.open_lines = 0
+        self.body_lines = 0
+        self.close_lines = 0
         self._buffer: List[str] = []
         self._start_line = 0
         self._start_ts = ""
@@ -180,6 +188,7 @@ class PayloadBlockReader:
         if self._buffer:
             if line.rstrip() == BLOCK_CLOSE:
                 self._just_closed = True
+                self.close_lines += 1
                 block = {
                     "line": self._start_line,
                     "ts": self._start_ts,
@@ -197,6 +206,7 @@ class PayloadBlockReader:
                 self._reset()
                 return None
             self._buffer.append(line)
+            self.body_lines += 1
             self._bytes += len(line)
             if len(self._buffer) > self.max_lines or self._bytes > self.max_bytes:
                 self.truncated += 1
@@ -208,6 +218,7 @@ class PayloadBlockReader:
             self._start_offset = offset
             self._buffer = ["{"]
             self._bytes = 1
+            self.open_lines += 1
         return None
 
 

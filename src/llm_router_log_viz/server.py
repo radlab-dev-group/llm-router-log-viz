@@ -228,6 +228,7 @@ class AppContext:
         with self.lock:
             snap = self.state.diagnostics.snapshot()
         snap["log_path"] = self.log_path
+        snap["lines"] = self.state.line_view()
         return snap
 
     def conversations(self) -> Dict:

@@ -96,6 +96,8 @@
   const knowledgeCountEl = document.getElementById("knowledge-count");
   const knowledgeWorkerEl = document.getElementById("knowledge-worker");
   // diagnostics view
+  const diagLinesEl = document.getElementById("diag-lines");
+  const diagLinesNoteEl = document.getElementById("diag-lines-note");
   const diagSubsystemsEl = document.getElementById("diag-subsystems");
   const diagServicesEl = document.getElementById("diag-services");
   const diagStartupEl = document.getElementById("diag-startup");
@@ -2061,8 +2063,57 @@
     }
   }
 
+  function renderDiagLines(lines) {
+    if (!diagLinesEl) return;
+    const view = lines || {};
+    const total = view.total || 0;
+    if (!total) {
+      diagLinesEl.innerHTML = `<div class="muted" style="font-size:11px">jeszcze nic nie wczytano…</div>`;
+      if (diagLinesNoteEl) diagLinesNoteEl.textContent = "";
+      return;
+    }
+    // Each bucket says what it is a share *of*: the file for the four parts of
+    // it, the log for the two that are counted inside it.
+    const ofTotal = (n) => (total ? `${((100 * (n || 0)) / total).toFixed(2)}% pliku` : "");
+    const ofLog = (n) => (view.log ? `${((100 * (n || 0)) / view.log).toFixed(2)}% logu` : "");
+    const rows = [
+      [total, "linii w pliku",
+        `= ${fmtCount(view.open)} + ${fmtCount(view.body)} + ${fmtCount(view.close)} + ${fmtCount(view.log)}`,
+        " head"],
+      [view.open, "linii otwierających ciało requestu",
+        `${fmtCount(view.bodies)} ciał · ${ofTotal(view.open)}`, ""],
+      [view.body, "linie w środkach requestów",
+        `${fmtCount(view.dropped)} porzuconych · ${fmtCount(view.truncated)} uciętych · ${ofTotal(view.body)}`,
+        ""],
+      [view.close, "zamknięć `}`", "jedno na ciało", ""],
+      [view.log, "reszta logu",
+        view.traceback ? `w tym ${fmtCount(view.traceback)} linii tracebacku` : "", ""],
+      [view.claimed, "z nich przeczytanych", ofLog(view.claimed) || "—", ""],
+    ];
+    diagLinesEl.innerHTML = rows.map(([n, label, note, cls]) =>
+      `<div class="line-row${cls}"><span class="line-n mono">${fmtCount(n)}</span>`
+      + `<span class="line-label">${esc(label)}</span>`
+      + `<span class="line-note muted">${esc(note)}</span></div>`).join("")
+      + (view.unclaimed
+        // The lines nobody read, named rather than counted: that is the whole
+        // point of the panel -- "niczyje" is either nothing or it is a clue.
+        ? `<div class="line-row"><span class="line-n mono warn">${fmtCount(view.unclaimed)}</span>`
+          + `<span class="line-label">niczyich</span>`
+          + `<span class="line-note muted">${ofLog(view.unclaimed) || "—"}</span></div>`
+          + (view.unclaimed_samples || []).map((sample) =>
+            `<div class="line-sample mono" title="${esc(sample)}">${esc(sample)}</div>`).join("")
+        : `<div class="line-row"><span class="line-n mono">0</span>`
+          + `<span class="line-label">niczyich</span>`
+          + `<span class="line-note muted">każda linia logu jest czytana przez któryś rejestr</span></div>`);
+    if (diagLinesNoteEl) {
+      diagLinesNoteEl.textContent = `${fmtCount(total)} linii · ${fmtCount(view.log)} logu`
+        + ` · ${fmtCount(view.unclaimed)} niczyich`;
+    }
+  }
+
   function renderDiagnosticsView() {
     const diagnostics = (lastState && lastState.diagnostics) || null;
+    renderDiagLines(lastState && lastState.lines);
     renderDiagSubsystems(diagnostics);
     renderDiagServices(diagnostics);
     renderDiagStartup(diagnostics);
@@ -2081,6 +2132,7 @@
       .then((body) => {
         if (!body) return;
         diagnosticsDetail = body;
+        renderDiagLines((lastState && lastState.lines) || body.lines);
         renderDiagFeed((lastState && lastState.diagnostics) || body);
         renderDiagTracebacks((lastState && lastState.diagnostics) || body);
       })

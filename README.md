@@ -109,7 +109,20 @@ The tab reads its log lines into three independent views:
 
 ### diagnostics
 
-"Everything else the log says about trouble", grouped per subsystem:
+"Everything else the log says about trouble", grouped per subsystem. It opens
+with the one panel that is not about trouble:
+
+- **Co z logu odczytano** — what the file is *made of*, and whether anybody read
+  it. Four buckets that add up to the size of the file: the log line that opened
+  a request body, the lines inside it, the `}` that closed it, and the rest of
+  the log. On `resouces/sample_logs_3` that is `114 + 480 892 + 114 + 3 482 =
+  484 602` — the file — of which 3 481 log lines are read by one registry or
+  another and **1 is read by nobody** (`asyncio: Using selector:
+  EpollSelector`, named in the panel rather than only counted). The traceback's
+  53 lines are counted among the log lines, not beside them: they are written
+  under a record that carries a timestamp of its own.
+
+Then, per subsystem:
 
 - **Fallbacki modeli** — `No available provider for model 'x' ... falling back
   to model 'y'`, `No provider available for model ... (fallback chain: ...)`,
@@ -138,6 +151,12 @@ The tab reads its log lines into three independent views:
 - **Pluginy** — `<Guardrail> failed to process payload: ...`.
 - **Start serwera** — `Gunicorn configuration: ...`, `Starting Waitress
   server ...`, `[AUTH] Authentication is ENABLED`.
+- **Traceback** — the lines a log writes *under* a record: a block ends on the
+  next record, and whether it was a traceback is decided once at the end. Frames
+  are split into the router's own tree and the libraries it stands on, and a boot
+  row that raised gets the exception next to it.
+- **Router surface** — every endpoint the build registered at startup, marked
+  with the ones this log's traffic touched.
 
 The incident feed (newest first, "errors only" filter) is fetched from
 `GET /api/diagnostics` while the tab is visible.

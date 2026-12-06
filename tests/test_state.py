@@ -256,3 +256,60 @@ def test_an_empty_body_does_not_take_the_correlation_slot():
     assert by_id[orphan].no_body is True and by_id[orphan].status is None
     # The POST that was in flight is the one parked, not the empty body.
     assert [record.request_id for record in state.requests.pending_decisions] == [post]
+
+
+# ------------------------------------------------------- what the file is made of
+def _feed(state, lines):
+    for number, line in enumerate(lines, 1):
+        state.add_request_line(line, line_no=number)
+    return state.line_view()
+
+
+def test_the_buckets_add_up_to_the_file_and_name_what_nobody_read():
+    """Four numbers, and their sum is the size of the file -- which is the only
+    reason to believe any of them."""
+    state = DashboardState()
+    view = _feed(state, [
+        "2026-12-06 04:56:49,645 DEBUG asyncio: Using selector: EpollSelector [request_id=-]",
+        _announce(_RID),
+        "2026-12-06 04:56:53,700 INFO llm_router_api.endpoints.endpoint_i: {",
+        '  "model": "auto_codex",',
+        '  "stream": true,',
+        f"}} [request_id={_RID}]",
+    ])
+    assert view["total"] == 6
+    assert view["open"] + view["body"] + view["close"] + view["log"] == view["total"]
+    assert (view["open"], view["body"], view["close"], view["log"]) == (1, 2, 1, 2)
+    assert view["bodies"] == 1 and view["dropped"] == 0 and view["truncated"] == 0
+    # The `[POST]` was read by the routing model. asyncio was read by nobody, and
+    # the panel names it instead of only counting it.
+    assert (view["claimed"], view["unclaimed"]) == (1, 1)
+    assert "asyncio: Using selector" in view["unclaimed_samples"][0]
+    # Measured over `sample_logs_3`, the same four numbers are 114 + 480 892 +
+    # 114 + 3 482 = 484 602 -- the size of the file -- with 1 line unclaimed.
+
+
+def test_a_line_of_a_traceback_is_read_by_the_reader_that_owns_it():
+    """The record above a traceback is a log line with a timestamp, so it belongs
+    to the log; the lines under it belong to the traceback."""
+    state = DashboardState()
+    view = _feed(state, [
+        "2026-12-06 04:49:49,712 ERROR __main__: Failed to start the server",
+        "Traceback (most recent call last):",
+        '  File "/x/y.py", line 1, in main',
+        "    run()",
+        "socket.gaierror: [Errno -2] Name or service not known",
+    ])
+    assert view["total"] == 5
+    assert view["log"] == 5 and view["traceback"] == 4
+    assert (view["claimed"], view["unclaimed"]) == (5, 0)
+
+
+def test_an_empty_body_line_is_read_by_somebody():
+    """``endpoint_i: {}`` matched no parser, so before it was recognised it was
+    one of the lines this panel would have called nobody's."""
+    state = DashboardState()
+    view = _feed(state, [_get(_RID), _empty_body(_RID)])
+    assert view["log"] == 2
+    assert (view["claimed"], view["unclaimed"]) == (2, 0)
+    assert state.requests.requests[0].no_body is True

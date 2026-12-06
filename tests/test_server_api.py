@@ -453,3 +453,23 @@ def test_a_session_step_carries_the_request_the_router_answered(tmp_path):
         assert router["status"] == 200
         assert router["duration_ms"] is not None
         assert router["candidates"] == ["openai", "lmstudio"]
+
+
+def test_the_line_accounting_travels_with_both_views(tmp_path):
+    """The panel reads it from the state stream, and `/api/diagnostics` carries
+    the same numbers for the tab that refreshes its own detail."""
+    text = "\n".join([
+        POST,
+        ROUTING,
+        PROVIDER,
+        RESPONSE,
+        "2026-11-26 09:41:12,900 DEBUG asyncio: Using selector: EpollSelector",
+    ]) + "\n"
+    with _client(tmp_path, text) as client:
+        state = _wait_for(client=client)
+        view = state["lines"]
+        assert view["total"] == 5
+        assert view["open"] + view["body"] + view["close"] + view["log"] == view["total"]
+        assert view["unclaimed"] == 1
+        assert "asyncio" in view["unclaimed_samples"][0]
+        assert client.get("/api/diagnostics").json()["lines"] == view

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict, deque
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from .events import RouterEventLog, parse_ts_epoch
 from .conversations import ConversationIndex
@@ -22,6 +22,8 @@ MAX_EVENT_CHANGES = 4096
 #: How many bodies may be waiting for the request they belong to. A router with
 #: four workers holds four; the rest is a log that never announces what it logs.
 MAX_PENDING_STREAM = 512
+#: How many unclaimed lines the accounting keeps a sample of.
+UNCLAIMED_SAMPLES = 6
 SESSION_GAP_S = 120.0
 BUCKET_S = 30
 
@@ -70,6 +72,14 @@ class DashboardState:
         #: ``{request_id: stream}`` of a body that closed *before* the request it
         #: belongs to was announced -- see :meth:`_stream_from_body`.
         self._pending_stream: "OrderedDict[str, bool]" = OrderedDict()
+        #: What of the file has been read, counted per line as it arrives --
+        #: see :meth:`line_view`.
+        self.log_lines = 0
+        self.claimed_lines = 0
+        self.unclaimed_lines = 0
+        #: A few of the lines nobody claimed, so the panel can name them instead
+        #: of only counting them.
+        self.unclaimed_samples: Deque[str] = deque(maxlen=UNCLAIMED_SAMPLES)
 
     # ----------------------------------------------------------------- raw
     def add_raw_line(self, line: str) -> None:
@@ -191,10 +201,22 @@ class DashboardState:
             self._stream_from_body(step)
         if self.conversations.is_body_line(line):
             return None
-        self.hosts.ingest(line, line_no=line_no)
-        self.knowledge.ingest(line, line_no=line_no)
-        self.diagnostics.ingest(line, line_no=line_no)
+        # Past the body gate, so this is a line of the log and not a line a
+        # request body quotes. Who read it is asked of all four of them: the
+        # three registries return what they parsed, and the traceback reader is
+        # asked whether it took the line.
+        self.log_lines += 1
+        tracebacks = self.diagnostics.tracebacks
+        before = tracebacks.read_lines
+        host = self.hosts.ingest(line, line_no=line_no)
+        knowledge = self.knowledge.ingest(line, line_no=line_no)
+        diagnostic = self.diagnostics.ingest(line, line_no=line_no)
         result = self.requests.ingest(line, line_no=line_no)
+        if host or knowledge or diagnostic or result or tracebacks.read_lines > before:
+            self.claimed_lines += 1
+        else:
+            self.unclaimed_lines += 1
+            self.unclaimed_samples.append(f"{line_no}: {line.rstrip()[:150]}")
         if result is None:
             return None
         kind, record = result
@@ -252,6 +274,48 @@ class DashboardState:
                 self._pending_stream.popitem(last=False)
             return
         self._set_stream(record, bool(stream))
+
+    def line_view(self) -> Dict[str, Any]:
+        """What the file is made of, and which of it anybody read.
+
+        Four buckets partition the file, so they can be checked against its size
+        instead of believed:
+
+                114  the log line that opened a body, ``... endpoint_i: {``
+            480 892  lines that sat inside one
+                114  the ``}`` that closed each of the 114 bodies
+              3 482  the rest of the log
+            --------
+            484 602  the file
+
+        The traceback is not a fifth bucket: its 53 lines are written under a
+        record that carries a timestamp, so they are already among the 3 482.
+        And of those, one was claimed by nobody -- ``asyncio: Using selector:
+        EpollSelector``. Everything else is read by the routing model, the host
+        registry, the knowledge registry, the diagnostics registry or the
+        traceback reader.
+        """
+        reader = self.conversations.reader
+        tracebacks = self.diagnostics.tracebacks
+        return {
+            "total": (
+                self.log_lines + reader.open_lines + reader.body_lines + reader.close_lines
+            ),
+            "open": reader.open_lines,
+            "body": reader.body_lines,
+            "close": reader.close_lines,
+            "bodies": reader.blocks,
+            "dropped": reader.dropped,
+            "truncated": reader.truncated,
+            # Among the log lines, not beside them -- see the docstring. Counted
+            # as they are read rather than once the block is parsed, so a block
+            # that turned out not to be a traceback is still not a log line.
+            "traceback": tracebacks.read_lines,
+            "log": self.log_lines,
+            "claimed": self.claimed_lines,
+            "unclaimed": self.unclaimed_lines,
+            "unclaimed_samples": list(self.unclaimed_samples),
+        }
 
     def _set_stream(self, record, stream: bool) -> None:
         if record.stream == stream:
@@ -322,6 +386,9 @@ class DashboardState:
             # /api/diagnostics.
             "knowledge": self.knowledge.snapshot(detailed=False),
             "diagnostics": self.diagnostics.snapshot(detailed=False),
+            # Seven numbers about the file itself: what it is made of and which
+            # of it was read. Small enough to ride with every delta.
+            "lines": self.line_view(),
         }
 
     def snapshot(self) -> dict:

@@ -567,6 +567,18 @@ body:not([data-tab="live_monitor"]) .status-row .meta.pool-only { display: none;
   border-left: 2px solid var(--amber-border); padding: 2px 0 2px 9px; }
 
 .diag-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; padding: 12px 14px; }
+/* CO Z LOGU ODCZYTANO: one row per bucket of the file, count right-aligned so
+   the column can be read as a column. */
+.line-row { display: flex; align-items: baseline; gap: 10px; }
+.line-n { flex: 0 0 86px; text-align: right; font-size: 12.5px; color: var(--fg-dim); }
+.line-row.head .line-n { color: var(--fg-strong); font-weight: 700; }
+.line-n.warn { color: var(--amber); font-weight: 700; }
+.line-label { flex: 1 1 auto; font-size: 12.5px; color: var(--fg-strong); }
+.line-note { flex: 0 0 auto; font-size: 11px; }
+.line-sample {
+  font-size: 10.5px; color: var(--fg-dim); padding: 2px 0 2px 96px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .diag-card {
   border: 1px solid var(--line); border-radius: var(--r); padding: 11px 12px;
   background: linear-gradient(180deg, rgba(18,26,36,0.7), rgba(10,14,20,0.6));

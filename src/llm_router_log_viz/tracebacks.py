@@ -244,6 +244,11 @@ class TracebackReader:
         self.dropped = 0
         #: Continuation lines a kept traceback accounted for.
         self.claimed_lines = 0
+        #: Lines buffered under a record, i.e. the lines of the file this reader
+        #: took. Not the same number as ``claimed_lines``, which counts only the
+        #: lines a traceback that was *kept* parsed -- but it is the one that
+        #: says which lines were read here, line by line, while they arrive.
+        self.read_lines = 0
         self._buffer: List[str] = []
         self._bytes = 0
         self._start_line = 0
@@ -276,6 +281,8 @@ class TracebackReader:
         """Feed one line; return the traceback this line closed, if any."""
         text = strip_request_context(line)
         if _RECORD_OPEN_RE.match(text):
+            # The record itself is a line of the log with a timestamp of its own,
+            # so it is not counted here: whatever claims it, claims it as itself.
             closed = self._flush()
             self._start_line = line_no
             self._trigger = _trigger_of(text, line_no)
@@ -285,6 +292,7 @@ class TracebackReader:
             # came later. A traceback with no owner names no request and no boot.
             return None
         self._buffer.append(text)
+        self.read_lines += 1
         self._bytes += len(text) + 1
         if len(self._buffer) > self.max_lines or self._bytes > self.max_bytes:
             self.dropped += 1

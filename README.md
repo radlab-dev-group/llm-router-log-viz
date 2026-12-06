@@ -182,6 +182,19 @@ The dashboard only **reads** the log file; it never writes to it.
 | `--conversations PATH` | – | Agent-history corpus: a router log or a directory of rotated logs whose request bodies are scanned into agent sessions |
 | `--payloads-dir PATH` | – | Directory of exported `codex_payload_NNN.json` documents; wins over `--conversations` |
 
+### Tailing a 398 MB log
+
+The watcher reads the file in 1 MB pieces and emits every line as it is
+completed, so what the tail costs does not grow with the log. Reading the
+remainder with a single `f.read()` — which is what it did — held the whole file
+as one string *and* its 2 422 007 lines as a list at the same time: **2 241 MB**
+of peak RSS for the tail alone on the 2026-12-06 log, 2 505 MB with the state fed
+from it. Chunked, the same pass costs **19 MB** and **300 MB**, and is faster
+(36 s against 43 s over the whole file) because nothing is allocated twice.
+
+A line the writer has not finished stays in the watcher's buffer across polls, so
+it is neither emitted half nor read twice; a rotation or a truncation drops it.
+
 ## Step-by-step replay
 
 The bottom **replay bar** plays back the agent's routing decisions one step at

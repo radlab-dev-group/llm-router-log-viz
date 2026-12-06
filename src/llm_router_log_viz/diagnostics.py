@@ -21,16 +21,30 @@ answers the adjacent questions the same log file contains — for the
     Auth OK: key=k1 endpoint=POST:/v1/responses model=auto_codex
     [keep-alive] request failed model=m id=p-1 host=http://h:7000 api_type=openai err=ConnectionError
     Gunicorn configuration: workers=4 threads=16 worker_class=gthread timeout=0 ...
+    Overriding trigger model: auto_codex
+    Overriding fallback mode: implement
+    Loading embedding model: /models/google/embeddinggemma-300m
+    Embedding model loaded successfully.
+    Index built: 6 targets, 175 total embeddings.
+    llm-router utils pipeline: ['agentic_routing_codex', 'agentic_routing_claude_code']
+    VERBOSE MODE IS ON: raw, UNMASKED request parameters are written to the log. ...
+    Stream type: StreamConversion.OPENAI
+    Masking mappings: {}
 
 Everything is folded into per-subsystem counters plus a recent incident feed;
 ``snapshot()`` returns the shape the UI renders directly. Parsing is tolerant:
 unrecognised lines yield ``None``.
+
+The last five shapes are not incidents: they are what the router *started as*
+and how it took each request in. The configuration is lifted out of the line
+feed into :attr:`DiagnosticsRegistry.config`, because a log of 398 MB answers
+the question "why is this file so big" with a single WARNING line.
 """
 from __future__ import annotations
 
 import re
 from collections import Counter
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from .parser import extract_timestamp
 from .hosts import parse_ts_epoch
@@ -39,6 +53,9 @@ MAX_INCIDENTS = 200
 # How many feed lines travel with the SSE snapshot (the full 200 stay behind
 # GET /api/diagnostics, which the tab polls while visible).
 COMPACT_INCIDENTS = 30
+# Startup lines are kept whole: the router writes a dozen of them before the
+# first request and they are the only record of how it was configured.
+MAX_STARTUP = 40
 
 # Kinds that always belong in the incident feed. The rest only when the log
 # level itself is a warning or an error: Auth OK, keep-alive sends and startup
@@ -49,6 +66,12 @@ NOTABLE_KINDS = {
     "services_config", "slot_warning", "plugin_failure",
 }
 
+# Kinds counted by what they report rather than by family: one entry per slot
+# problem, one per startup line, one per stream conversion, one per masking
+# shape. It is also what the feed shows, so a VERBOSE banner reads as
+# ``startup/verbose`` rather than as one more anonymous startup line.
+COUNT_BY_WHAT = {"slot_warning", "startup", "stream", "masking"}
+
 # Display order / Polish labels for the subsystem panels.
 SUBSYSTEMS = (
     ("fallback", "Fallbacki modeli"),
@@ -57,6 +80,7 @@ SUBSYSTEMS = (
     ("services", "LLM services monitor"),
     ("lb", "Load balancing / sloty"),
     ("auth", "Auth"),
+    ("request", "Requesty: strumień i masking"),
     ("plugin", "Pluginy / guardrails"),
     ("startup", "Start serwera"),
 )
@@ -152,6 +176,21 @@ _GUNICORN_RE = re.compile(r"Gunicorn configuration:\s*(?P<config>.+?)\s*$")
 _WAITRESS_RE = re.compile(r"Starting Waitress server on\s*(?P<bind>[^\s]+)\s+with [^\s]+ threads")
 _AUTH_ENABLED_RE = re.compile(r"\[AUTH\]\s*(?P<line>Authentication is ENABLED.*)$")
 _AUTH_INIT_RE = re.compile(r"\[AUTH\]\s*(?P<line>Auth system initialized.*)$")
+_VERBOSE_RE = re.compile(r"VERBOSE MODE IS ON:\s*(?P<text>.+)$")
+_TRIGGER_MODEL_RE = re.compile(r"Overriding trigger model:\s*(?P<model>\S+)")
+_FALLBACK_MODE_RE = re.compile(r"Overriding fallback mode:\s*(?P<mode>\S+)")
+_EMBEDDING_RE = re.compile(r"Loading embedding model:\s*(?P<path>\S+)")
+_EMBEDDING_DONE_RE = re.compile(r"Embedding model loaded successfully\.")
+_INDEX_BUILT_RE = re.compile(
+    r"Index built:\s*(?P<targets>\d+) targets,\s*(?P<embeddings>\d+) total embeddings\."
+)
+_UTILITY_PIPELINE_RE = re.compile(r"utils pipeline:\s*\[(?P<plugins>[^\]]*)\]")
+_STREAM_TYPE_RE = re.compile(r"Stream type:\s*(?P<kind>[A-Za-z0-9_.]+)")
+_MASKING_RE = re.compile(r"Masking mappings:\s*(?P<mappings>.+?)\s*$")
+
+# An empty mapping list is the normal case: the PII layer ran and replaced
+# nothing. Anything else is worth reading, so it is kept as text.
+_EMPTY_MAPPINGS = {"{}", "[]", "-", "none", "''", '""'}
 
 
 def _level(line: str) -> str:
@@ -450,11 +489,81 @@ def parse_diagnostics_line(line: str, line_no: int = 0) -> Optional[Dict]:
         return result(kind="startup", subsystem="startup", what="auth",
                       text=match.group("line"), message=match.group("line"))
 
+    match = _VERBOSE_RE.search(line)
+    if match:
+        text = match.group("text").strip()
+        return result(kind="startup", subsystem="startup", what="verbose", text=text,
+                      message=f"VERBOSE: {text[:160]}")
+
+    match = _TRIGGER_MODEL_RE.search(line)
+    if match:
+        return result(kind="startup", subsystem="startup", what="trigger_model",
+                      text=match.group("model"),
+                      message=f"trigger model: {match.group('model')}")
+
+    match = _FALLBACK_MODE_RE.search(line)
+    if match:
+        return result(kind="startup", subsystem="startup", what="fallback_mode",
+                      text=match.group("mode"),
+                      message=f"tryb fallback: {match.group('mode')}")
+
+    match = _EMBEDDING_RE.search(line)
+    if match:
+        return result(kind="startup", subsystem="startup", what="embedding",
+                      text=match.group("path"),
+                      message=f"embedding: {match.group('path')}")
+
+    if _EMBEDDING_DONE_RE.search(line):
+        return result(kind="startup", subsystem="startup", what="embedding_loaded",
+                      text="model embeddingów wczytany", message="model embeddingów wczytany")
+
+    match = _INDEX_BUILT_RE.search(line)
+    if match:
+        targets, embeddings = match.group("targets"), match.group("embeddings")
+        return result(kind="startup", subsystem="startup", what="index",
+                      targets=int(targets), embeddings=int(embeddings),
+                      text=f"{targets} targets, {embeddings} total embeddings",
+                      message=f"indeks: {targets} celów, {embeddings} embeddingów")
+
+    match = _UTILITY_PIPELINE_RE.search(line)
+    if match:
+        plugins = [_unquote(item) for item in match.group("plugins").split(",") if item.strip()]
+        return result(kind="startup", subsystem="startup", what="pipeline",
+                      plugins=plugins, text=", ".join(plugins),
+                      message=f"potok: {', '.join(plugins)}")
+
+    match = _STREAM_TYPE_RE.search(line)
+    if match:
+        return result(kind="stream", subsystem="request", what=match.group("kind"),
+                      stream=match.group("kind"),
+                      message=f"strumień {match.group('kind')}")
+
+    match = _MASKING_RE.search(line)
+    if match:
+        mappings = match.group("mappings").strip()
+        empty = mappings.lower() in _EMPTY_MAPPINGS
+        return result(kind="masking", subsystem="request",
+                      what="empty" if empty else "mapped",
+                      mappings=mappings,
+                      message=("masking: brak mapowań" if empty
+                               else f"masking: {mappings[:120]}"))
+
     return None
 
 
 class DiagnosticsRegistry:
     """Folds diagnostics lines into per-subsystem counters and a feed."""
+
+    #: Startup line -> the config key it answers. ``verbose`` and ``index`` are
+    #: handled by shape rather than by name, so they are not listed here.
+    CONFIG_KEYS = {
+        "trigger_model": "trigger_model",
+        "fallback_mode": "fallback_mode",
+        "embedding": "embedding_model",
+        "pipeline": "pipeline",
+        "gunicorn": "gunicorn",
+        "waitress": "waitress",
+    }
 
     def __init__(self) -> None:
         self.counters: Dict[str, Counter] = {key: Counter() for key, _ in SUBSYSTEMS}
@@ -468,6 +577,7 @@ class DiagnosticsRegistry:
         self.auth = Counter()
         self.keep_alive = Counter()
         self.startup: List[Dict] = []
+        self.config: Dict[str, Any] = {}
         self.incidents: List[Dict] = []
         self.total_lines = 0
         self.first_ts = ""
@@ -489,9 +599,7 @@ class DiagnosticsRegistry:
     def _record(self, payload: Dict) -> None:
         subsystem = payload["subsystem"]
         kind = payload["kind"]
-        # Slot warnings are one family: count them by what they report, so the
-        # panel can answer "how many stale/renew/acquire problems".
-        if kind == "slot_warning":
+        if kind in COUNT_BY_WHAT:
             kind = payload["what"]
         self.counters[subsystem][kind] += 1
         if payload["level"] in ("warn", "error"):
@@ -511,6 +619,50 @@ class DiagnosticsRegistry:
             "level": payload["level"],
             "message": payload["message"],
         }
+
+    def _remember_config(self, payload: Dict) -> None:
+        """Lift the configuration out of the startup lines.
+
+        The feed shows the last dozen lines and is capped; the configuration is
+        what a reader actually comes for, so it is kept by name instead.
+        """
+        what = payload.get("what") or ""
+        if what == "verbose":
+            self.config["verbose"] = payload.get("text") or ""
+            return
+        if what == "index":
+            self.config["index"] = {
+                "targets": payload.get("targets"),
+                "embeddings": payload.get("embeddings"),
+            }
+            return
+        key = self.CONFIG_KEYS.get(what)
+        if key is None:
+            return
+        if what == "pipeline":
+            self.config[key] = list(payload.get("plugins") or [])
+        else:
+            self.config[key] = payload.get("text") or ""
+
+    def _remember_startup(self, payload: Dict) -> None:
+        """Keep one line per startup fact, with however many times it repeated.
+
+        The router writes the utility pipeline once per registered handler — 34
+        times in the 2026-12-06 log — so a plain append fills the feed with
+        copies of the same line and pushes the configuration out of sight.
+        """
+        what = payload.get("what") or ""
+        for entry in self.startup:
+            if entry["what"] == what:
+                entry["count"] += 1
+                return
+        self.startup.append({
+            "ts": payload["ts"],
+            "what": what,
+            "text": payload.get("text") or "",
+            "count": 1,
+        })
+        del self.startup[:-MAX_STARTUP]
 
     # ------------------------------------------------------------------ ingest
     def ingest(self, line: str, line_no: int = 0) -> Optional[Dict]:
@@ -553,11 +705,8 @@ class DiagnosticsRegistry:
         elif kind == "keep_alive":
             self.keep_alive[payload["what"]] += 1
         elif kind == "startup":
-            self.startup.append({
-                "ts": payload["ts"],
-                "what": payload["what"],
-                "text": payload["text"],
-            })
+            self._remember_startup(payload)
+            self._remember_config(payload)
         self._record(payload)
         return payload
 
@@ -616,7 +765,8 @@ class DiagnosticsRegistry:
             },
             "auth": dict(self.auth),
             "keep_alive": dict(self.keep_alive),
-            "startup": self.startup[-8:],
+            "config": dict(self.config),
+            "startup": self.startup[-12:],
             "totals": {
                 "lines": self.total_lines,
                 "warn": warn_total,

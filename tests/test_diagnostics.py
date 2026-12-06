@@ -125,6 +125,25 @@ HOST_PROBE = (
     "2026-12-01 10:00:43,100 DEBUG facade: [provider-monitor.status] cfg-1 "
     "[http://10.0.0.5:7000] model=gpt-x status=true reason=ok"
 )
+VERBOSE_ON = (
+    "2026-12-01 09:57:00,100 WARNING __main__: VERBOSE MODE IS ON: raw, UNMASKED request "
+    "parameters are written to the log. This exposes PII and must never be committed."
+)
+TRIGGER_MODEL = "2026-12-01 09:57:01,100 INFO ep: Overriding trigger model: auto_codex"
+FALLBACK_MODE = "2026-12-01 09:57:02,100 INFO ep: Overriding fallback mode: implement"
+EMBEDDING = (
+    "2026-12-01 09:57:03,100 INFO ep: Loading embedding model: "
+    "/models/community/google/embeddinggemma-300m"
+)
+EMBEDDING_DONE = "2026-12-01 09:57:04,100 INFO ep: Embedding model loaded successfully."
+INDEX_BUILT = "2026-12-01 09:57:05,100 INFO ep: Index built: 6 targets, 175 total embeddings."
+UTILITY_PIPELINE = (
+    "2026-12-01 09:57:06,100 DEBUG ep: llm-router utils pipeline: "
+    "['agentic_routing_codex', 'agentic_routing_claude_code']"
+)
+STREAM_TYPE = "2026-12-01 10:00:44,100 DEBUG ep: Stream type: StreamConversion.OPENAI"
+MASKING_EMPTY = "2026-12-01 10:00:44,200 DEBUG ep: Masking mappings: {}"
+MASKING_MAPPED = '2026-12-01 10:00:44,300 DEBUG ep: Masking mappings: {"PESEL": "<id>"}'
 
 
 # ---------------------------------------------------------------- line parsing
@@ -340,6 +359,15 @@ def test_startup_lines_kept():
     assert set(whats) == {"auth", "gunicorn", "waitress"}
 
 
+def test_a_startup_line_repeated_is_counted_not_appended():
+    """The pipeline is logged once per handler — 34 times in the 2026-12-06 log."""
+    snap = registry_with([GUNICORN, UTILITY_PIPELINE, UTILITY_PIPELINE, UTILITY_PIPELINE]).snapshot()
+    pipeline = [item for item in snap["startup"] if item["what"] == "pipeline"]
+    assert len(pipeline) == 1
+    assert pipeline[0]["count"] == 3
+    assert subsystem(snap, "startup")["kinds"]["pipeline"] == 3
+
+
 def test_incident_feed_gating():
     registry = registry_with([AUTH_OK, GUNICORN, LB_STRATEGY, KEEP_ALIVE_SENT,
                               FALLBACK, CHAIN_FAILURE])
@@ -393,3 +421,61 @@ def test_dashboard_state_feeds_diagnostics():
     assert diagnostics["keep_alive"]["request_failed"] == 1
     # Compact: the feed is bounded, full detail behind /api/diagnostics.
     assert len(diagnostics["incidents"]) <= 30
+
+
+# ------------------------------------------------- configuration and the request
+def test_startup_configuration_lines():
+    assert parse_diagnostics_line(VERBOSE_ON)["what"] == "verbose"
+    assert parse_diagnostics_line(TRIGGER_MODEL)["text"] == "auto_codex"
+    assert parse_diagnostics_line(FALLBACK_MODE)["text"] == "implement"
+    assert parse_diagnostics_line(EMBEDDING)["what"] == "embedding"
+    assert parse_diagnostics_line(EMBEDDING_DONE)["what"] == "embedding_loaded"
+    assert parse_diagnostics_line(UTILITY_PIPELINE)["plugins"] == [
+        "agentic_routing_codex", "agentic_routing_claude_code",
+    ]
+    index = parse_diagnostics_line(INDEX_BUILT)
+    assert (index["targets"], index["embeddings"]) == (6, 175)
+
+
+def test_stream_and_masking_are_per_request_evidence():
+    assert parse_diagnostics_line(STREAM_TYPE)["what"] == "StreamConversion.OPENAI"
+    assert parse_diagnostics_line(MASKING_EMPTY)["what"] == "empty"
+    mapped = parse_diagnostics_line(MASKING_MAPPED)
+    assert mapped["what"] == "mapped"
+    assert mapped["mappings"] == '{"PESEL": "<id>"}'
+
+
+def test_config_is_lifted_out_of_the_line_feed():
+    snap = registry_with([
+        GUNICORN, TRIGGER_MODEL, FALLBACK_MODE, EMBEDDING, INDEX_BUILT,
+        UTILITY_PIPELINE, VERBOSE_ON, AUTH_ENABLED,
+    ]).snapshot()
+    assert snap["config"] == {
+        "gunicorn": "workers=4 threads=16 worker_class=gthread timeout=0",
+        "trigger_model": "auto_codex",
+        "fallback_mode": "implement",
+        "embedding_model": "/models/community/google/embeddinggemma-300m",
+        "index": {"targets": 6, "embeddings": 175},
+        "pipeline": ["agentic_routing_codex", "agentic_routing_claude_code"],
+        "verbose": ("raw, UNMASKED request parameters are written to the log. "
+                    "This exposes PII and must never be committed."),
+    }
+
+
+def test_verbose_banner_is_the_one_warning_that_reaches_the_feed():
+    """It is a startup line, so only its level lets it past the feed gate."""
+    snap = registry_with([GUNICORN, VERBOSE_ON, STREAM_TYPE, MASKING_EMPTY]).snapshot()
+    startup = subsystem(snap, "startup")
+    assert startup["warn"] == 1
+    verbose = [item for item in snap["incidents"] if item["kind"] == "verbose"]
+    assert len(verbose) == 1
+    assert verbose[0]["level"] == "warn"
+    assert verbose[0]["message"].startswith("VERBOSE:")
+
+
+def test_request_subsystem_counts_stream_and_masking():
+    snap = registry_with([STREAM_TYPE, MASKING_EMPTY, MASKING_MAPPED]).snapshot()
+    item = subsystem(snap, "request")
+    assert item is not None
+    assert item["kinds"] == {"StreamConversion.OPENAI": 1, "empty": 1, "mapped": 1}
+    assert item["count"] == 3

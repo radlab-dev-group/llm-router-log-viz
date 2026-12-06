@@ -1537,8 +1537,18 @@
     const lb = (diagnostics && diagnostics.load_balancing) || {};
     const auth = (diagnostics && diagnostics.auth) || {};
     const keepAlive = (diagnostics && diagnostics.keep_alive) || {};
+    const config = (diagnostics && diagnostics.config) || {};
     const startup = (diagnostics && diagnostics.startup) || [];
     diagStartupEl.innerHTML = `
+      <div class="section-label">konfiguracja</div>
+      <div class="kv-row"><span class="k">trigger</span><span class="mono">${esc(config.trigger_model || "—")}</span></div>
+      <div class="kv-row"><span class="k">tryb fallback</span><span class="mono">${esc(config.fallback_mode || "—")}</span></div>
+      ${config.pipeline && config.pipeline.length
+        ? `<div class="kv-row"><span class="k">potok</span><span class="mono">${config.pipeline.map((name) => esc(name)).join(", ")}</span></div>`
+        : ""}
+      ${config.index ? `<div class="kv-row"><span class="k">indeks</span><span>${esc(config.index.targets)} cel / ${esc(config.index.embeddings)} embeddingów</span></div>` : ""}
+      ${config.embedding_model ? `<div class="kv-row"><span class="k">embedding</span><span class="mono" title="${esc(config.embedding_model)}">${esc(config.embedding_model.split("/").pop())}</span></div>` : ""}
+      ${config.verbose ? `<div class="kv-row" title="${esc(config.verbose)}"><span class="k">verbose</span><span class="chip chip-warn">ON — surowe parametry requestów lądują w logu</span></div>` : ""}
       <div class="kv-row"><span class="k">strategia LB</span><span class="mono">${esc(lb.strategy || "—")}</span></div>
       ${chipRow(Object.entries(lb.slot_warnings || {}).map(([kind, n]) =>
         [kind, n, kind === "lb_strategy" ? "" : "chip-warn"]))}
@@ -1560,7 +1570,7 @@
       ${startup.length ? startup.map((item) => `
         <div class="feed-row lv-info">
           <span class="feed-ts">${esc(shortTs(item.ts))}</span>
-          <span class="feed-kind">${esc(item.what)}</span>
+          <span class="feed-kind">${esc(item.what)}${item.count > 1 ? ` ×${item.count}` : ""}</span>
           <span class="feed-msg">${esc(item.text)}</span>
         </div>`).join("")
         : `<div class="muted" style="font-size:11px">brak linii startu (log zaczyna sie pozniej)</div>`}

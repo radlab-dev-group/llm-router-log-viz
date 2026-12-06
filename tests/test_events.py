@@ -355,3 +355,21 @@ def test_a_line_written_outside_a_request_names_no_request():
     # keeps the id it was announced under.
     assert record.request_id == REQ_A
     assert record.status == 200
+
+
+def test_a_change_is_remembered_so_a_delta_can_repeat_the_row():
+    """A record is created empty and filled in, so "created" is not "known"."""
+    log = RouterEventLog()
+    log.ingest(_post(REQ_A))
+    assert list(log.changes) == []
+    assert log.requests[0].revision == 0
+
+    log.ingest(_decision(REQ_A, "implement"))
+    assert [(rev, seq) for rev, seq in log.changes] == [(1, 1)]
+    assert log.requests[0].revision == 1
+
+    before = log.revision
+    log.ingest(_reply(REQ_A, 200))
+    assert [row.seq for row in log.changed(before)] == [1]
+    assert log.changed(log.revision) == []
+    assert log.requests[0].revision == before + 1

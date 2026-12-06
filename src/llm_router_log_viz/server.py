@@ -118,6 +118,10 @@ class AppContext:
             "raw": self.raw_total,
             "events": self.state.total_events,
             "requests": self.state.requests.created_total,
+            # A request is opened by its ``[POST]`` and finished by its reply,
+            # so "how many arrived" is not enough to say what a client is owed:
+            # the revision says what changed since it last looked.
+            "rev": self.state.requests.revision,
         }
 
     def _delta_locked(self, since: Dict) -> Dict:
@@ -128,6 +132,7 @@ class AppContext:
         new_raw_count = self.raw_total - since.get("raw", 0)
         new_event_count = self.state.total_events - since.get("events", 0)
         new_request_count = self.state.requests.created_total - since.get("requests", 0)
+        revision = int(since.get("rev", 0) or 0)
 
         def window(items, count):
             if count <= 0:
@@ -136,14 +141,28 @@ class AppContext:
                 return list(items)
             return list(items[-count:])
 
+        # Everything created since the cursor, plus everything it was already
+        # told about but has not seen finished: the decision, the backend and
+        # the reply all land after the request that announces them.
+        by_seq = {record.seq: record for record in requests}
+        picked = {record.seq for record in self.state.requests.changed(revision)}
+        picked.update(record.seq for record in window(requests, new_request_count))
+        changed_requests = [by_seq[seq] for seq in sorted(picked) if seq in by_seq]
+
+        announced = window(events, new_event_count)
+        seen = {ev.get("seq") for ev in announced}
+        answered = [
+            ev for ev in self.state.changed_events(revision) if ev.get("seq") not in seen
+        ]
+
         delta = self.state.aggregates()
         delta.update(
             {
                 "kind": "delta",
                 "cursor": self._cursor_locked(),
                 "raw_lines": window(raw_lines, new_raw_count),
-                "events": window(events, new_event_count),
-                "requests": [r.to_dict() for r in window(requests, new_request_count)],
+                "events": list(announced) + answered,
+                "requests": [r.to_dict() for r in changed_requests],
             }
         )
         return delta

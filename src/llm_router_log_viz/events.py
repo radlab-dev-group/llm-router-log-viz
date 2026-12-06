@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 from .parser import (
     MemorySkipBuffer,
@@ -45,6 +46,11 @@ _FAILED_RE = re.compile(r"Provider request failed:\s*HTTP\s*(?P<status>\d{3})\s*
 _ERROR_JSON_RE = re.compile(r"provider:\s*(?P<json>\{.*\})\s*$")
 
 _KV_RE = re.compile(r"(?P<key>[a-zA-Z_]+)=(?P<value>[^\s]+)")
+
+#: How many record changes are remembered. A client is addressed by the
+#: revision it last saw, so a change older than this is only reachable through
+#: a full snapshot -- the same wall the retention window already builds.
+MAX_REQUEST_CHANGES = 4096
 
 _TS_FORMATS = (
     "%Y-%m-%d %H:%M:%S,%f",
@@ -150,6 +156,11 @@ class RequestRecord:
     prompt_tokens: Optional[int] = None
     ctx_tokens: Optional[int] = None
     session: Optional[int] = None
+    #: Bumped on every change the record takes after it was created. A request
+    #: is opened by its ``[POST]`` and finished by its reply, and the decision,
+    #: the backend and the status are all logged in between -- so the delta
+    #: that announces a request is never the last word about it.
+    revision: int = 0
 
     @property
     def mode(self) -> Optional[str]:
@@ -211,6 +222,36 @@ class RouterEventLog:
     pending_semantic: Optional[Dict] = None
     pending_memory: MemorySkipBuffer = field(default_factory=MemorySkipBuffer)
     pending_decisions: List[RoutingEvent] = field(default_factory=list)
+    #: Monotonic counter of the changes recorded below.
+    revision: int = 0
+    #: ``(revision, seq)`` of every change a record took, newest last.
+    changes: Deque[Tuple[int, int]] = field(default_factory=deque)
+
+    def touch(self, record: Optional[RequestRecord]) -> Optional[RequestRecord]:
+        """Note that *record* changed, so the deltas say so again.
+
+        Returns the record, so a caller that already holds one can do it in the
+        same expression it hands the record back.
+        """
+        if record is None:
+            return None
+        self.revision += 1
+        record.revision = self.revision
+        self.changes.append((self.revision, record.seq))
+        while len(self.changes) > MAX_REQUEST_CHANGES:
+            self.changes.popleft()
+        return record
+
+    def changed(self, revision: int) -> List[RequestRecord]:
+        """The records that changed after *revision*, oldest first.
+
+        A record trimmed out of the retained window is dropped with it: what a
+        client is owed is the finished row, and a row that no longer exists is
+        only reachable through a full snapshot anyway.
+        """
+        seqs = {seq for rev, seq in self.changes if rev > revision}
+        by_seq = {record.seq: record for record in self.requests}
+        return [by_seq[seq] for seq in sorted(seqs) if seq in by_seq]
 
     def _next_seq(self) -> int:
         return self.requests[-1].seq + 1 if self.requests else 1
@@ -244,7 +285,7 @@ class RouterEventLog:
                 record.ts = event.ts
             if record.ts_epoch is None:
                 record.ts_epoch = ts_epoch
-            return self._named(record, request_id)
+            return self.touch(self._named(record, request_id))
 
         # No open request slot. If earlier decisions are queued (their
         # responses were still in flight), fill the oldest one: its reply is
@@ -259,7 +300,7 @@ class RouterEventLog:
             if record.provider == "-":
                 record.provider = "-"
             self.open_request = record
-            return self._named(record, request_id)
+            return self.touch(self._named(record, request_id))
 
         record = RequestRecord(
             seq=self._next_seq(),
@@ -270,7 +311,7 @@ class RouterEventLog:
         )
         self.requests.append(record)
         self.open_request = record
-        return self._named(record, request_id)
+        return self.touch(self._named(record, request_id))
 
     @staticmethod
     def _named(record: RequestRecord, request_id: str) -> RequestRecord:
@@ -341,6 +382,7 @@ class RouterEventLog:
     def add_provider(self, provider: str) -> None:
         if self.open_request is not None and self.open_request.provider == "-":
             self.open_request.provider = provider
+            self.touch(self.open_request)
 
     def add_backend(
         self,
@@ -366,7 +408,7 @@ class RouterEventLog:
         # The load balancer resolves the trigger model (auto_codex) to a real one.
         if record.model in ("-", "auto_codex") and model:
             record.model = model
-        return record
+        return self.touch(record)
 
     def add_error(
         self,
@@ -399,7 +441,7 @@ class RouterEventLog:
         record.error_message = detail.get("error_message", "-") or "-"
         record.prompt_tokens = detail.get("prompt_tokens")
         record.ctx_tokens = detail.get("ctx_tokens")
-        return record
+        return self.touch(record)
 
     def add_response(
         self,
@@ -425,7 +467,7 @@ class RouterEventLog:
             duration_ms = round(max(0.0, (ts_epoch - base_epoch) * 1000.0), 1)
         record.duration_ms = duration_ms
         self.open_request = None
-        return record
+        return self.touch(record)
 
     def _match_response(
         self, url: Optional[str], request_id: str = ""

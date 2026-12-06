@@ -317,11 +317,45 @@
       `<span class="kv"><span class="k">model</span>=<span class="v model">${esc(ev.model)}</span></span>`,
       `<span class="kv"><span class="k">sim</span>=<span class="v">${ev.similarity == null ? "-" : Number(ev.similarity).toFixed(3)}</span></span>`,
     ].join(" ");
-    return `<div class="log-line codex">${session}${ts}${mode} ${rest}${reqId}${host}${status}${latency}</div>`;
+    return `<div class="log-line codex" data-seq="${ev.seq || 0}">${session}${ts}${mode} ${rest}${reqId}${host}${status}${latency}</div>`;
   }
 
   function trimDom(el) {
     while (el.childElementCount > MAX_DOM_LINES) el.removeChild(el.firstElementChild);
+  }
+
+  function replaceCodexLine(ev) {
+    const line = codexLogEl.querySelector(`.log-line[data-seq="${ev.seq}"]`);
+    if (!line) return;
+    const holder = document.createElement("div");
+    holder.innerHTML = eventLineHtml(ev);
+    line.replaceWith(holder.firstElementChild);
+  }
+
+  /**
+   * Fold a delta's decisions into the ones the client already holds.
+   *
+   * A decision is logged when it is made and answered seconds later, so the
+   * stream carries the same ``seq`` twice -- once bare, once with the host,
+   * status and duration of the reply. The later one wins and a row already on
+   * screen is rewritten in place; only the seqs nobody had are new lines.
+   */
+  function mergeEvents(incoming) {
+    const known = new Map(clientEvents.map((ev) => [ev.seq, ev]));
+    const fresh = [];
+    const updated = [];
+    for (const ev of incoming || []) {
+      const held = known.get(ev.seq);
+      if (held) {
+        Object.assign(held, ev);
+        updated.push(held);
+      } else {
+        known.set(ev.seq, ev);
+        fresh.push(ev);
+      }
+    }
+    clientEvents = [...known.values()].slice(-MAX_CLIENT_EVENTS);
+    return { fresh, updated };
   }
 
   function appendRaw(lines) {
@@ -534,12 +568,11 @@
       updateDiagnosticsView();
       return;
     }
-    if (delta.events && delta.events.length) {
-      clientEvents = clientEvents.concat(delta.events).slice(-MAX_CLIENT_EVENTS);
-    }
+    const { fresh, updated } = mergeEvents(delta.events);
     applyHeader(lastState);
     appendRaw(delta.raw_lines || []);
-    appendCodex(delta.events || []);
+    appendCodex(fresh);
+    updated.forEach(replaceCodexLine);
     renderCounters(lastState);
     renderTimeline();
     renderGraph(lastState);
@@ -823,11 +856,18 @@
   // counts what came in. Used by both the SSE delta path and the poll fallback.
   function absorbIntoReplay(events) {
     if (!events || !events.length) return 0;
-    const known = new Set(replay.events.map((ev) => ev.seq));
+    const known = new Map(replay.events.map((ev) => [ev.seq, ev]));
     let arrived = 0;
     for (const ev of events) {
-      if (known.has(ev.seq)) continue;
-      known.add(ev.seq);
+      const held = known.get(ev.seq);
+      if (held) {
+        // The same decision again, now with the answer that landed after it was
+        // logged: the later copy is the finished one, so it fills the step in
+        // instead of counting as a step of its own.
+        Object.assign(held, ev);
+        continue;
+      }
+      known.set(ev.seq, ev);
       replay.events.push(ev);
       arrived += 1;
     }

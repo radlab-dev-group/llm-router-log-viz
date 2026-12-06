@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-from typing import Dict, List, Optional
+from typing import Deque, Dict, List, Optional, Tuple
 
 from .events import RouterEventLog, parse_ts_epoch
 from .conversations import ConversationIndex
@@ -15,6 +15,10 @@ MAX_RAW_LINES = 400
 # retention window is deliberately wider than one screen of history.
 MAX_EVENTS = 5000
 MAX_REQUESTS = 2000
+#: How many decision changes are remembered, for the same reason the request
+#: changes are: a decision is logged before its reply lands, so a client is
+#: told about it twice -- once when it is decided, once when it is answered.
+MAX_EVENT_CHANGES = 4096
 SESSION_GAP_S = 120.0
 BUCKET_S = 30
 
@@ -48,6 +52,9 @@ class DashboardState:
         self.sessions: List[dict] = []
         self._last_routing_epoch: Optional[float] = None
         self._event_by_line: Dict[int, dict] = {}
+        #: ``(revision, seq)`` of every decision the reply changed, newest last.
+        self.event_changes: Deque[Tuple[int, int]] = deque()
+        self._event_by_seq: Dict[int, dict] = {}
         self.hosts = HostRegistry(stale_after_s=stale_after_s)
         # Two more readers of the same stream: the knowledge layer's own
         # telemetry and the "everything else that goes wrong" diagnostics.
@@ -98,6 +105,24 @@ class DashboardState:
         return session
 
     # -------------------------------------------------------------- events
+    def changed_events(self, revision: int) -> List[dict]:
+        """The decisions whose answer landed after *revision*, oldest first.
+
+        A decision is logged when it is made and answered seconds later, so a
+        client that was told about the decision holds a row with no host, no
+        status and no duration unless it is told again.
+        """
+        seqs = {seq for rev, seq in self.event_changes if rev > revision}
+        return [self._event_by_seq[seq] for seq in sorted(seqs) if seq in self._event_by_seq]
+
+    def _answered(self, ev: Optional[dict]) -> None:
+        """Note that a stored decision gained its answer, and remember it."""
+        if not ev:
+            return
+        self.event_changes.append((self.requests.revision, ev["seq"]))
+        while len(self.event_changes) > MAX_EVENT_CHANGES:
+            self.event_changes.popleft()
+
     def add_event(self, event: RoutingEvent) -> dict:
         ts_epoch = parse_ts_epoch(event.ts)
         session = self._assign_session(ts_epoch, event.ts)
@@ -109,6 +134,7 @@ class DashboardState:
         ev["ts_epoch"] = ts_epoch
         ev["seq"] = self.total_events + 1
         self.events.append(ev)
+        self._event_by_seq[ev["seq"]] = ev
         if event.line_no:
             self._event_by_line[event.line_no] = ev
         if len(self.events) > self.max_events:
@@ -117,6 +143,7 @@ class DashboardState:
             # events it points at and keeps stale dicts alive forever.
             if dropped.get("line_no"):
                 self._event_by_line.pop(dropped["line_no"], None)
+            self._event_by_seq.pop(dropped.get("seq"), None)
 
         self.total_events += 1
         self.mode_counts[event.mode] += 1
@@ -176,9 +203,14 @@ class DashboardState:
         if record is not None and record.routing is not None:
             ev = self._event_by_line.get(record.routing.line_no)
             if ev is not None:
+                before = (ev.get("duration_ms"), ev.get("status"), ev.get("host"))
                 ev["duration_ms"] = record.duration_ms
                 ev["status"] = record.status
                 ev["host"] = record.host
+                if before != (ev["duration_ms"], ev["status"], ev["host"]):
+                    # Only when something actually landed: the decision line
+                    # itself runs through here too, with nothing to add yet.
+                    self._answered(ev)
             record.session = self.sessions[-1]["id"]
         if len(self.requests.requests) > MAX_REQUESTS:
             self.requests.requests.pop(0)

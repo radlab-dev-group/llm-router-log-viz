@@ -119,6 +119,67 @@ def test_delta_only_carries_new_raw_lines(tmp_path):
         ctx.stop()
 
 
+# ------------------------------------------------- a request outlives its delta
+def test_the_deltas_rebuild_a_finished_request(tmp_path):
+    """A request is opened by its POST and finished by its reply.
+
+    The delta that announces it carries none of what happened in between, so
+    the decision, the provider and the reply each have to say so again: what a
+    client holds is the row, not a pointer to it.
+    """
+    ctx = _context(tmp_path)
+    try:
+        records = {}
+        events = {}
+        cursor = ctx.cursor()
+        for number, line in enumerate((POST, ROUTING, PROVIDER, RESPONSE), 1):
+            ctx.handle_line(line, line_no=number)
+            delta = ctx._delta_locked(cursor)
+            cursor = delta["cursor"]
+            for row in delta["requests"]:
+                records[row["seq"]] = row
+            for ev in delta["events"]:
+                events[ev["seq"]] = ev
+        snapshot = ctx.state.snapshot()
+        assert records == {row["seq"]: row for row in snapshot["requests"]}
+        assert events == {ev["seq"]: ev for ev in snapshot["events"]}
+        assert records[1]["mode"] == "plan"
+        assert records[1]["status"] == 200 and records[1]["duration_ms"] == 2666.0
+        assert events[1]["status"] == 200 and events[1]["duration_ms"] == 2666.0
+    finally:
+        ctx.stop()
+
+
+def test_nothing_is_repeated_while_nothing_changes(tmp_path):
+    """The decision line repeats its own row; the provider line repeats only the record."""
+    ctx = _context(tmp_path)
+    try:
+        cursor = ctx.cursor()
+        ctx.handle_line(POST, line_no=1)
+        cursor = ctx._delta_locked(cursor)["cursor"]
+
+        ctx.handle_line(ROUTING, line_no=2)
+        delta = ctx._delta_locked(cursor)
+        cursor = delta["cursor"]
+        assert [row["seq"] for row in delta["requests"]] == [1]
+        assert [ev["seq"] for ev in delta["events"]] == [1]
+
+        ctx.handle_line(PROVIDER, line_no=3)
+        delta = ctx._delta_locked(cursor)
+        cursor = delta["cursor"]
+        # The provider landed on the record; the decision was not answered yet,
+        # so repeating the decision would be saying the same thing twice.
+        assert delta["events"] == []
+        assert [row["provider"] for row in delta["requests"]] == ["lab3-flash-next"]
+
+        ctx.handle_line(RESPONSE, line_no=4)
+        delta = ctx._delta_locked(cursor)
+        assert [ev["status"] for ev in delta["events"]] == [200]
+        assert [row["status"] for row in delta["requests"]] == [200]
+    finally:
+        ctx.stop()
+
+
 def test_watcher_stops_itself_when_not_following(tmp_path):
     log = tmp_path / "router.log"
     log.write_text(f"{POST}\n{ROUTING}\n{PROVIDER}\n{RESPONSE}\n", encoding="utf-8")

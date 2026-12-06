@@ -7,7 +7,27 @@ from llm_router_log_viz.parser import (
     parse_codex_memory_skip_line,
     parse_lines,
     parse_semantic_routing_line,
+    strip_request_context,
 )
+
+
+# ---------------------------------------------------------------- the request marker
+def test_strip_request_context_takes_the_router_marker_off():
+    """A newer router appends the request it is logging to every line it writes."""
+    line = (
+        "2026-12-06 04:54:23,638 INFO llm_router_api.endpoints.endpoint_i: Codex routing: "
+        "mode=implement source=phase model=qwen/Qwen4-35B-A3B-Uncensored similarity=1.000 "
+        "class=main reason=patch 1 file(s) evidence=patch memory=- semantic=- "
+        "[request_id=d8c0d73d8c634ad385455d56389357d9]"
+    )
+    assert strip_request_context(line).endswith("memory=- semantic=-")
+    # The ``}`` that closes a request body is tagged like any other line.
+    assert strip_request_context("} [request_id=d8c0d73d8c634ad385455d56389357d9]") == "}"
+    # A line written outside a request says so with a dash.
+    assert strip_request_context('... "GET / HTTP/1.1" 200 1508 [request_id=-]') == '... "GET / HTTP/1.1" 200 1508'
+    assert strip_request_context("2026-12-06 04:54:23,638 INFO llm_router_api: noise") == (
+        "2026-12-06 04:54:23,638 INFO llm_router_api: noise"
+    )
 
 
 def test_parse_real_codex_routing_line():

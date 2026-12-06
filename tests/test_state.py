@@ -1,6 +1,9 @@
 from llm_router_log_viz.parser import parse_codex_routing_line
 from llm_router_log_viz.state import DashboardState
 
+# The id a reinstalled router appends to every line it writes.
+_RID = "d8c0d73d8c634ad385455d56389357d9"
+
 
 def _ev(line, n=1):
     return parse_codex_routing_line(line, line_no=n)
@@ -71,4 +74,42 @@ def test_request_body_lines_are_not_log_lines():
     assert state.last_event["mode"] == "implement"
     assert {row["id"]: row["count"] for row in state.snapshot()["nodes"]}["implement"] == 1
     # The body is still indexed as an agent request.
+    assert state.conversations.snapshot()["totals"]["requests"] == 1
+
+
+def test_a_tagged_log_leaves_no_mark_in_what_is_parsed():
+    """The router tags every line it writes with the request it belongs to.
+
+    Measured on the 82 MB / 484 602-line log of a reinstalled router: all 1 336
+    log lines carry ``[request_id=…]``, the 48 ``}`` that close a request body
+    included, and a line written outside a request carries ``[request_id=-]``.
+    Left in place it stops a body from closing -- which empties the agent
+    history -- drags the marker into a probe's ``reason=``, and keeps the
+    urllib3 reply from matching the pattern that closes a request.
+    """
+    state = DashboardState()
+    lines = [
+        "2026-12-01 10:00:00,100 INFO llm_router_api.endpoints.endpoint_i: {",
+        '  "model": "auto_codex",',
+        '  "input": [],',
+        '  "client_metadata": {"thread_id": "t-1"}',
+        f"}} [request_id={_RID}]",
+        "2026-12-01 10:00:01,000 INFO llm_router_plugins.routing.codex Codex routing: "
+        f"mode=implement source=phase model=m1 similarity=1.0 class=main reason=- "
+        f"evidence=- memory=- semantic=- [request_id={_RID}]",
+        "2026-12-01 10:00:01,400 DEBUG facade: [provider-monitor.status] m1:7000 "
+        "[http://10.0.0.1:7000/] model=m1 status=true reason=ok [request_id=-]",
+        "2026-12-01 10:00:03,900 DEBUG urllib3.connectionpool: http://10.0.0.1:7000 "
+        f'"POST /v1/responses HTTP/1.1" 200 None [request_id={_RID}]',
+    ]
+    for number, line in enumerate(lines, 1):
+        state.add_request_line(line, line_no=number)
+
+    # The marker is not the value of the field above it.
+    assert state.last_event["semantic"] == "-"
+    # The reply still closes the request the decision opened.
+    assert state.last_event["status"] == 200
+    assert state.last_event["duration_ms"] == 2900.0
+    assert state.snapshot()["hosts"]["hosts"][0]["last_reason"] == "ok"
+    # And the body closed, so the history has a request in it.
     assert state.conversations.snapshot()["totals"]["requests"] == 1

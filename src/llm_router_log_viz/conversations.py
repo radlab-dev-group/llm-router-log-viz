@@ -48,6 +48,7 @@ from .parser import (
     MemorySkipBuffer,
     is_codex_routing_line,
     parse_codex_routing_line,
+    strip_request_context,
 )
 from .payload_items import ITEM_TEXT_CAP, clip, compact_item, session_meta
 from .events import parse_ts_epoch
@@ -131,7 +132,7 @@ class PayloadBlockReader:
         log, a source file with ``mode= %s`` in it. One recorded log holds 334
         ``Codex routing:`` lines of which 48 sit inside bodies.
         """
-        return bool(self._buffer) or _opens_body(LOG_LINE_RE.match(line))
+        return bool(self._buffer) or _opens_body(LOG_LINE_RE.match(strip_request_context(line)))
 
     def _reset(self) -> None:
         self._buffer = []
@@ -142,6 +143,10 @@ class PayloadBlockReader:
 
     def feed(self, line: str, line_no: int = 0, offset: Optional[int] = None) -> Optional[Dict]:
         """Feed one log line; return the completed block, if this line closed it."""
+        # The marker comes off first: the router tags the line it just wrote
+        # with the request it belongs to, the closing ``}`` of a body included,
+        # and ``} [request_id=...]`` is not the ``}`` the block ends on.
+        line = strip_request_context(line)
         match = LOG_LINE_RE.match(line)
         if self._buffer:
             if line.rstrip() == BLOCK_CLOSE:
@@ -193,7 +198,10 @@ def iter_log_records(path: Any, reader: Optional[PayloadBlockReader] = None) -> 
             if not raw:
                 break
             number += 1
-            line = raw.decode("utf-8", "replace").rstrip("\n")
+            # The router's request marker is off before anybody reads the line:
+            # the block reader needs the bare ``}`` and the decision below it
+            # needs its last field to be the field, not the marker.
+            line = strip_request_context(raw.decode("utf-8", "replace").rstrip("\n"))
             # Fed before anything else reads the line: a refusal is claimed only
             # by the decision on the very next one, and only the distance
             # between them says whether that decision ever arrived.

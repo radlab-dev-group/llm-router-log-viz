@@ -182,6 +182,65 @@ def test_is_body_line_separates_a_body_from_an_interleaved_logger():
     assert reader.blocks == 0 and reader.dropped == 1
 
 
+REQUEST_ID = "d8c0d73d8c634ad385455d56389357d9"
+
+
+def tagged_log():
+    """The same history through a router that tags every line it writes.
+
+    The marker lands on the ``}`` the block reader ends on, so a body has to
+    close on ``} [request_id=…]`` -- and what comes back still has to be JSON.
+    The opener keeps no marker: the pretty printer writes the body, not the
+    log formatter that tags the line.
+    """
+    def tag(line):
+        return f"{line} [request_id={REQUEST_ID}]"
+
+    lines = []
+    for body, ts in ((payload(BASE_ITEMS), TS1), (payload(CHAIN), TS2)):
+        body_lines = block(lines, body, ts)
+        lines += body_lines[:-1]
+        lines.append(tag(body_lines[-1]))
+        lines.append(tag(DECISION))
+    return "\n".join(lines) + "\n"
+
+
+def test_a_tagged_closing_brace_still_closes_the_body():
+    reader = PayloadBlockReader()
+    blocks = [found for found in
+              (reader.feed(line, line_no=number)
+               for number, line in enumerate(tagged_log().splitlines(), 1))
+              if found]
+    assert len(blocks) == 2
+    assert reader.dropped == 0 and reader.truncated == 0
+    # The marker is router chrome: the body handed back is still parseable.
+    assert blocks[1]["text"].endswith("\n}")
+    assert json.loads(blocks[1]["text"])["model"] == "auto_codex"
+    assert json.loads(blocks[1]["text"])["prompt_cache_key"] == "t-1"
+
+
+def test_a_tagged_log_yields_payloads_and_an_untouched_decision(tmp_path):
+    log = _write_log(tmp_path, tagged_log(), "router.log")
+    records = list(iter_log_records(log))
+    assert [record["kind"] for record in records] == ["payload", "decision"] * 2
+    decision = records[1]["decision"]
+    assert decision["mode"] == "implement"
+    # Left in place, the marker would be the value of the last field.
+    assert decision["semantic"] == "-"
+
+
+def test_the_live_tail_reads_a_tagged_history(tmp_path):
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate(tagged_log().splitlines(), 1):
+        index.ingest_line(line, line_no=number)
+
+    snapshot = index.snapshot()
+    assert snapshot["totals"]["requests"] == 2
+    row = snapshot["sessions"][0]
+    assert row["modes"] == {"implement": 2}
+    assert [step["seq"] for step in index.conversation("t-1")["steps"]] == [1, 2]
+
+
 def test_iter_log_records_yields_payloads_and_decisions_in_stream_order():
     log = _write_log(Path("/tmp") / "conv_iter", history_log(), "router.log")
     records = list(iter_log_records(log))

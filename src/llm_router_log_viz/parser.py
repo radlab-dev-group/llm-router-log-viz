@@ -27,6 +27,27 @@ KNOWN_MODES = [
     "compaction",
 ]
 
+#: The router appends the request it is logging to *every* line it writes, and
+#: marks the ones written outside a request with a dash:
+#:
+#: .. code-block:: text
+#:
+#:     ... Codex routing: mode=implement ... memory=- [request_id=d8c0d73d...]
+#:     } [request_id=d8c0d73d...]
+#:     ... "GET / HTTP/1.1" 200 1508 [request_id=-]
+#:
+#: It is always the last thing on the line, so every reader that takes a value
+#: to the end of the line has to know it is there: the bare ``}`` that closes a
+#: request body, ``status=true reason=ok``, and the urllib3 reply the
+#: correlation matches as ``"POST ... HTTP/1.1" 200``. Take it off once, before
+#: the line reaches anybody -- :func:`strip_request_context`.
+_REQUEST_CONTEXT_RE = re.compile(r"[ \t]*\[request_id=[^\]\s]*\][ \t]*$")
+
+
+def strip_request_context(line: str) -> str:
+    """*line* with the router's trailing request marker taken off."""
+    return _REQUEST_CONTEXT_RE.sub("", line)
+
 
 @dataclass
 class RoutingEvent:

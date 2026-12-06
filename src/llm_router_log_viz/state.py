@@ -8,7 +8,7 @@ from .conversations import ConversationIndex
 from .diagnostics import DiagnosticsRegistry
 from .hosts import STALE_AFTER_S, HostRegistry
 from .knowledge import KnowledgeRegistry
-from .parser import KNOWN_MODES, RoutingEvent
+from .parser import KNOWN_MODES, RoutingEvent, strip_request_context
 
 MAX_RAW_LINES = 400
 # Routing decisions are small dicts and the replay UI walks them, so the
@@ -148,6 +148,12 @@ class DashboardState:
         they are folded into the host registry here as well; that keeps a
         single ingestion entry point for every line of the log.
         """
+        # The router tags every line it writes with the request it belongs to,
+        # and the tag is the last thing on all of them, so it comes off here:
+        # the block reader needs the bare ``}`` to close a body, the host
+        # registry needs ``reason=ok`` to stop there, and the correlation needs
+        # the urllib3 reply to still end the line it matches on.
+        line = strip_request_context(line)
         # The block reader goes first: it owns the one fact every other reader
         # needs. A request body is logged over many lines and quotes whatever
         # the agent had read -- a README documenting the `Codex routing:`

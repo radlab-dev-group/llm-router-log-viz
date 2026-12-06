@@ -21,6 +21,7 @@
   const GRAPH_KNOWN_BOTTOM = 260;
   const MAX_DOM_LINES = 500;
   const MAX_CLIENT_EVENTS = 5000;
+  const MAX_REQUEST_ROWS = 200;
 
   const rawLogEl = document.getElementById("raw-log");
   const codexLogEl = document.getElementById("codex-log");
@@ -79,6 +80,10 @@
   const hostCountEl = document.getElementById("host-count");
   const poolCountEl = document.getElementById("pool-count");
   const downCountEl = document.getElementById("down-count");
+  // The router's own request ledger
+  const reqChipsEl = document.getElementById("req-chips");
+  const reqLedgerEl = document.getElementById("req-ledger");
+  const reqLedgerNoteEl = document.getElementById("req-ledger-note");
   // agentic_knowledge view
   const knWiringEl = document.getElementById("kn-wiring");
   const knMiningEl = document.getElementById("kn-mining");
@@ -101,6 +106,9 @@
 
   // Client-side mirror of routing events: keeps deltas cheap (append, no refetch).
   let clientEvents = [];
+  // ... and of requests, by seq: a request is announced empty and filled in by
+  // the lines after it, so the map holds the row the deltas last described.
+  let clientRequests = new Map();
   let layout = Object.assign({}, NODE_POS);
   let appliedGraphHeight = (() => {
     const parts = (graphEl.getAttribute("viewBox") || "").split(/\s+/);
@@ -542,6 +550,8 @@
   function renderFull(state) {
     lastState = state;
     clientEvents = (state.events || []).slice(-MAX_CLIENT_EVENTS);
+    clientRequests = new Map();
+    mergeRequests(state.requests);
     replay.pendingRaw = [];
     resetContainers();
     applyHeader(state);
@@ -558,6 +568,7 @@
 
   function renderDelta(delta) {
     lastState = Object.assign({}, lastState || {}, delta);
+    mergeRequests(delta.requests);
     if (replay.active) {
       // Stay frozen: accumulate history for the replay, buffer the raw stream,
       // and surface how much has piled up behind the scrubber.
@@ -1239,7 +1250,106 @@
       .catch(() => renderHostDetail());
   }
 
+  // ------------------------------------------------------- the request ledger
+  // One row per request the router announced. A request is opened by its
+  // ``[POST]`` and closed by its reply, and the decision, the backend and the
+  // status all land in between -- so the stream carries the same seq more than
+  // once and the map holds whatever was said about it last.
+  const REQ_SLOW_MS = 1000;
+
+  function mergeRequests(incoming) {
+    for (const row of incoming || []) {
+      const held = clientRequests.get(row.seq);
+      if (held) Object.assign(held, row);
+      else clientRequests.set(row.seq, row);
+    }
+  }
+
+  function dashIf(value) {
+    return value && value !== "-" ? esc(value) : `<span class="muted">—</span>`;
+  }
+
+  function requestRowHtml(row, peak) {
+    const tip = [
+      `request routera ${row.request_id || "-"}`,
+      row.endpoint && row.endpoint !== "-" ? row.endpoint : "",
+      row.model && row.model !== "-" ? `model ${row.model}` : "",
+      row.config_id && row.config_id !== "-" ? `config ${row.config_id}` : "",
+      row.engine && row.engine !== "-" ? `engine ${row.engine}` : "",
+      row.error_type && row.error_type !== "-" ? `${row.error_type}: ${row.error_message}` : "",
+    ].filter(Boolean).join(" · ");
+    const announced = row.endpoint && row.endpoint !== "-"
+      ? esc(row.endpoint)
+      : `<span class="muted">bez ogłoszenia</span>`;
+    const mode = row.mode
+      ? `<span class="badge ${modeClass(row.mode)}">${esc(row.mode)}</span>`
+      : `<span class="muted">—</span>`;
+    // The config id reads ``family:variant:port``. The host column already
+    // carries the port, so the row shows the variant -- the part that says
+    // which config actually served the request -- and the tooltip the whole id.
+    const parts = String(row.config_id || "").split(":");
+    const config = parts.length >= 2 && parts[0] !== ""
+      ? esc(parts.slice(1).join(":").replace(/:\d+$/, ""))
+      : dashIf(row.config_id);
+    const status = row.status != null
+      ? `<span class="kv"><span class="v ${row.status >= 400 ? "err" : ""}">${esc(row.status)}</span></span>`
+      : `<span class="muted">otwarty</span>`;
+    let dur = `<span class="muted">—</span>`;
+    if (row.duration_ms != null) {
+      const width = peak > 0 ? Math.max(3, Math.round((row.duration_ms / peak) * 100)) : 3;
+      const bar = row.status != null && row.status >= 400
+        ? "bad"
+        : (row.duration_ms >= REQ_SLOW_MS ? "slow" : "");
+      dur = `<span class="req-dur"><span class="req-dur-bar ${bar}">`
+        + `<i style="width:${width}%"></i></span><span>${fmtMs(row.duration_ms)}</span></span>`;
+    }
+    const reqId = row.request_id
+      ? `<span class="mono">${esc(row.request_id.slice(0, 8))}</span>`
+      : `<span class="muted">—</span>`;
+    return `<tr class="${row.status == null ? "open" : ""}" title="${esc(tip)}">`
+      + `<td class="seq">${esc(row.seq)}</td>`
+      + `<td>${esc(shortTs(row.ts))}</td>`
+      + `<td>${announced}</td>`
+      + `<td>${mode}</td>`
+      + `<td class="host-cell">${dashIf(String(row.host || "-").replace(/^https?:\/\//, ""))}</td>`
+      + `<td class="mono">${config}</td>`
+      + `<td>${status}</td>`
+      + `<td class="dur-cell">${dur}</td>`
+      + `<td class="req-cell">${reqId}</td>`
+      + `</tr>`;
+  }
+
+  function renderRequestLedger() {
+    if (!reqLedgerEl) return;
+    const rows = [...clientRequests.values()].sort((a, b) => a.seq - b.seq);
+    // Newest on top: the panel is read while the router is still working.
+    const shown = rows.slice(-MAX_REQUEST_ROWS).reverse();
+    const peak = rows.reduce((max, row) => Math.max(max, row.duration_ms || 0), 0);
+    const routed = rows.filter((row) => row.host && row.host !== "-");
+    const answered = rows.filter((row) => row.status != null);
+    const errors = answered.filter((row) => row.status >= 400);
+    const gets = rows.filter((row) => String(row.endpoint || "").startsWith("GET"));
+    const silent = rows.length - answered.length;
+    const chips = [
+      ["ogłoszone", rows.length, ""],
+      ["skierowane", routed.length, ""],
+      ["z reply", answered.length, ""],
+      ["bez reply", silent, silent ? "warn" : ""],
+      ["błędy", errors.length, errors.length ? "bad" : ""],
+      ["GET", gets.length, ""],
+    ];
+    reqChipsEl.innerHTML = chips.map(([label, value, cls]) =>
+      `<span class="req-chip ${cls}"><b>${esc(String(value))}</b> ${esc(label)}</span>`).join("");
+    reqLedgerNoteEl.textContent = shown.length < rows.length
+      ? `ostatnie ${shown.length} z ${rows.length}`
+      : `${rows.length} requestów`;
+    reqLedgerEl.innerHTML = shown.length
+      ? shown.map((row) => requestRowHtml(row, peak)).join("")
+      : `<tr><td colspan="9" class="muted">czekam na requesty…</td></tr>`;
+  }
+
   function renderLiveMonitor() {
+    renderRequestLedger();
     const payload = currentHostsPayload();
     if (payload && payload.hosts) renderMonitorHeader(payload);
     if (!payload) {

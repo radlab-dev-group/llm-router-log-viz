@@ -416,6 +416,29 @@ body[data-tab="live_monitor"] .status-row .meta.codex-only { display: none; }
 .stat-down { color: var(--red); }
 
 .monitor-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 360px); gap: 0; min-height: 0; flex: 1; }
+
+/* The router's own view of a request: announced, decided, sent, answered. */
+.panel-requests { min-height: 0; display: flex; flex-direction: column; }
+.req-chips { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 14px 0; }
+.req-chip {
+  display: inline-flex; align-items: baseline; gap: 6px; padding: 4px 9px;
+  border: 1px solid var(--line); border-radius: 999px; background: rgba(255,255,255,0.02);
+  font-family: var(--mono); font-size: 11px; color: var(--fg-dim);
+}
+.req-chip b { color: var(--fg-strong); font-weight: 700; font-size: 12px; }
+.req-chip.warn b { color: var(--amber); }
+.req-chip.bad b { color: var(--red); }
+.req-table-wrap { flex: 1; min-height: 0; overflow: auto; margin: 10px 14px 14px;
+  border: 1px solid var(--line-soft); border-radius: 6px; max-height: 46vh; }
+.req-table td.seq { color: var(--fg-faint); }
+.req-table td.dur-cell { min-width: 130px; }
+.req-dur { display: flex; align-items: center; gap: 8px; }
+.req-dur-bar { flex: 0 0 70px; height: 5px; border-radius: 3px; background: rgba(255,255,255,0.06); overflow: hidden; }
+.req-dur-bar > i { display: block; height: 100%; background: var(--blue); }
+.req-dur-bar.slow > i { background: var(--amber); }
+.req-dur-bar.bad > i { background: var(--red); }
+.req-table tr.open td.dur-cell { color: var(--fg-faint); }
+.req-table td.req-cell { color: var(--fg-faint); }
 .host-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px;
   padding: 12px 14px; overflow: auto; min-height: 0; align-content: start; }
 .host-card {

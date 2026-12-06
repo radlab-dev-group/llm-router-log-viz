@@ -74,6 +74,37 @@
         </aside>
       </div>
     </section>
+
+    <section class="panel panel-requests">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">REQUESTY ROUTERA</div>
+          <div class="panel-sub">cykl jednego requestu — od ogłoszenia, przez werdykt i wybór hosta, do reply</div>
+        </div>
+        <div class="panel-actions">
+          <span class="muted" id="req-ledger-note"></span>
+        </div>
+      </div>
+      <div class="req-chips" id="req-chips"></div>
+      <div class="req-table-wrap">
+        <table class="timeline-table req-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>czas</th>
+              <th>ogłoszony</th>
+              <th>tryb</th>
+              <th>host</th>
+              <th>config</th>
+              <th>http</th>
+              <th>dur</th>
+              <th>request</th>
+            </tr>
+          </thead>
+          <tbody id="req-ledger"></tbody>
+        </table>
+      </div>
+    </section>
   </main>
 
   <!-- ========================================================= agentic_codex -->

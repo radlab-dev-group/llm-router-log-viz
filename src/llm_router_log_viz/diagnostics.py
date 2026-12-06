@@ -55,6 +55,17 @@ boot and none of it about a request:
     [keep-alive-monitor] thread started
     [keep-alive-monitor] deleting keepalive:providers:next_wakeup
 
+And the last shape is not a fact about the box but a fact about the build: what
+it serves at all.
+
+.. code-block:: text
+
+    Registered endpoint GET /v1/models (OpenAIModelsV1Handler)
+    Instantiating OpenAIModelsV1Handler
+
+34 endpoints, each registered once per boot, and 34 handlers instantiated -- so
+a reader of one log can say which of them the traffic actually touched.
+
 Everything is folded into per-subsystem counters plus a recent incident feed;
 ``snapshot()`` returns the shape the UI renders directly. Parsing is tolerant:
 unrecognised lines yield ``None``.
@@ -119,6 +130,7 @@ SUBSYSTEMS = (
     ("memory", "Pamięć routingu"),
     ("plugin", "Pluginy / guardrails"),
     ("startup", "Start serwera"),
+    ("registry", "Powierzchnia routera"),
 )
 
 _FALLBACK_RE = re.compile(
@@ -257,6 +269,15 @@ _REDIS_CONNECT_RE = re.compile(
     r"\bError (?P<code>-?\d+) connecting to\s*(?P<rest>.+?)\s*$"
 )
 _KEEP_ALIVE_MONITOR_RE = re.compile(r"\[keep-alive-monitor\]\s*(?P<text>.+?)\s*$")
+# What the build serves. ``register`` writes one line per endpoint per boot and
+# ``auto_loader`` one per handler, so 34 endpoints read as 68 registrations in a
+# log holding two living boots -- and the two numbers together say how the
+# registry behaved across a restart.
+_ENDPOINT_RE = re.compile(
+    r"Registered endpoint (?P<method>GET|POST|PUT|PATCH|DELETE) (?P<path>\S+) "
+    r"\((?P<handler>[A-Za-z0-9_.]+)\)"
+)
+_HANDLER_RE = re.compile(r"\bInstantiating (?P<handler>[A-Za-z0-9_.]+)\b")
 _LB_REDIS_REMOVE_RE = re.compile(
     r"Removing (?P<strategy>\S+)\s*=>\s*(?P<key>\S+) from (?P<store>\S+)"
 )
@@ -716,6 +737,23 @@ def parse_diagnostics_line(line: str, line_no: int = 0) -> Optional[Dict]:
                       text=f"{key} z {store}",
                       message=f"LB: {strategy} stracił klucz {key} ({store})")
 
+    match = _ENDPOINT_RE.search(line)
+    if match:
+        method = match.group("method")
+        path = match.group("path")
+        handler = match.group("handler")
+        return result(kind="endpoint", subsystem="registry",
+                      method=method, path=path, handler=handler,
+                      text=f"{method} {path}",
+                      message=f"{method} {path} ({handler})")
+
+    match = _HANDLER_RE.search(line)
+    if match:
+        handler = match.group("handler")
+        return result(kind="handler", subsystem="registry",
+                      handler=handler, text=handler,
+                      message=f"handlery: {handler}")
+
     match = _STREAM_TYPE_RE.search(line)
     if match:
         return result(kind="stream", subsystem="request", what=match.group("kind"),
@@ -775,6 +813,10 @@ class DiagnosticsRegistry:
         self.keep_alive = Counter()
         self.startup: List[Dict] = []
         self.config: Dict[str, Any] = {}
+        # ``"GET /v1/models" -> the endpoint``, and handler name -> how many
+        # times the auto-loader instantiated it.
+        self.endpoints: Dict[str, Dict] = {}
+        self.handlers: Counter = Counter()
         self.incidents: List[Dict] = []
         self.total_lines = 0
         self.first_ts = ""
@@ -861,6 +903,35 @@ class DiagnosticsRegistry:
         })
         del self.startup[:-MAX_STARTUP]
 
+    def _remember_endpoint(self, payload: Dict) -> None:
+        """Keep one entry per endpoint, however many boots registered it."""
+        key = f"{payload['method']} {payload['path']}"
+        entry = self.endpoints.get(key)
+        if entry is None:
+            entry = {
+                "method": payload["method"],
+                "path": payload["path"],
+                "handler": payload["handler"],
+                "registrations": 0,
+                "first_ts": "",
+                "last_ts": "",
+            }
+            self.endpoints[key] = entry
+        entry["registrations"] += 1
+        if not entry["first_ts"]:
+            entry["first_ts"] = payload["ts"]
+        entry["last_ts"] = payload["ts"]
+
+    def registry_view(self) -> List[Dict]:
+        """The endpoints, GET first, each with its handler and its instantiation."""
+        out = []
+        for entry in self.endpoints.values():
+            view = dict(entry)
+            view["instantiated"] = self.handlers.get(entry["handler"], 0)
+            out.append(view)
+        out.sort(key=lambda item: (item["method"] != "GET", item["path"]))
+        return out
+
     # ------------------------------------------------------------------ ingest
     def ingest(self, line: str, line_no: int = 0) -> Optional[Dict]:
         payload = parse_diagnostics_line(line, line_no=line_no)
@@ -904,6 +975,10 @@ class DiagnosticsRegistry:
         elif kind == "startup":
             self._remember_startup(payload)
             self._remember_config(payload)
+        elif kind == "endpoint":
+            self._remember_endpoint(payload)
+        elif kind == "handler":
+            self.handlers[payload["handler"]] += 1
         self._record(payload)
         return payload
 
@@ -963,6 +1038,23 @@ class DiagnosticsRegistry:
             "auth": dict(self.auth),
             "keep_alive": dict(self.keep_alive),
             "config": dict(self.config),
+            "registry": {
+                "endpoints": self.registry_view(),
+                # A handler the auto-loader instantiated that no endpoint claims
+                # -- which would mean the registry lost one.
+                "unregistered": sorted(
+                    name for name in self.handlers
+                    if name not in {entry["handler"] for entry in self.endpoints.values()}
+                ),
+                "totals": {
+                    "endpoints": len(self.endpoints),
+                    "get": sum(1 for e in self.endpoints.values() if e["method"] == "GET"),
+                    "post": sum(1 for e in self.endpoints.values() if e["method"] == "POST"),
+                    "registrations": sum(e["registrations"] for e in self.endpoints.values()),
+                    "handlers": len(self.handlers),
+                    "instantiations": sum(self.handlers.values()),
+                },
+            },
             # One line per distinct fact, already de-duplicated by ``what``, so
             # the whole list travels: cutting it to twelve dropped the
             # configuration lines, which are the first ones a boot writes.

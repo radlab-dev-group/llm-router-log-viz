@@ -100,6 +100,8 @@
   const diagServicesEl = document.getElementById("diag-services");
   const diagStartupEl = document.getElementById("diag-startup");
   const diagFeedEl = document.getElementById("diag-feed");
+  const diagSurfaceEl = document.getElementById("diag-surface");
+  const diagSurfaceNoteEl = document.getElementById("diag-surface-note");
   const diagFeedNoteEl = document.getElementById("diag-feed-note");
   const diagErrorsOnly = document.getElementById("diag-errors-only");
   const diagCountEl = document.getElementById("diag-count");
@@ -1815,6 +1817,68 @@
     `;
   }
 
+  // The request ledger says which endpoints this log's traffic touched; the
+  // registry says which ones the build serves at all. Between them they answer
+  // "34 endpoints and two of them were used".
+  function trafficEndpoints() {
+    const seen = new Set();
+    for (const row of clientRequests.values()) {
+      const endpoint = String(row.endpoint || "");
+      if (!endpoint || endpoint === "-") continue;
+      const space = endpoint.indexOf(" ");
+      seen.add((space > 0 ? endpoint.slice(space + 1) : endpoint).replace(/^\/+/, ""));
+    }
+    return seen;
+  }
+
+  function renderDiagSurface(diagnostics) {
+    if (!diagSurfaceEl) return;
+    const registry = (diagnostics && diagnostics.registry) || {};
+    const totals = registry.totals || {};
+    const endpoints = registry.endpoints || [];
+    if (!endpoints.length) {
+      diagSurfaceEl.innerHTML = `<div class="muted" style="font-size:11px">brak linii
+        <span class="mono">Registered endpoint</span> — log zaczyna się po rejestracji
+        albo ten router jej nie loguje</div>`;
+      if (diagSurfaceNoteEl) diagSurfaceNoteEl.textContent = "";
+      return;
+    }
+    const seen = trafficEndpoints();
+    const used = endpoints.filter((item) => seen.has(String(item.path).replace(/^\/+/, "")));
+    diagSurfaceEl.innerHTML = endpoints.map((item) => {
+      const path = String(item.path || "");
+      const hit = seen.has(path.replace(/^\/+/, ""));
+      // A handler that was never instantiated is registered but not built.
+      const made = item.instantiated ? "" : " unmade";
+      return `<div class="surface-item ${hit ? "seen" : ""}${made}"`
+        + ` title="${esc(item.method)} ${esc(path)} · ${esc(item.handler)}`
+        + ` · zarejestrowany ×${esc(item.registrations)}`
+        + `${item.instantiated ? ` · instancjonowany ×${esc(item.instantiated)}` : " · nie instancjonowany"}">`
+        + `<span class="surface-method ${String(item.method).toLowerCase() === "get" ? "get" : ""}">`
+        + `${esc(item.method)}</span>`
+        + `<span class="surface-path">${esc(path)}</span>`
+        + (hit ? `<span class="surface-seen">użity</span>` : "")
+        + `<span class="surface-handler" title="${esc(item.handler)}">${esc(item.handler)}</span>`
+        + `</div>`;
+    }).join("")
+      + ((registry.unregistered || []).length
+        ? `<div class="surface-item unmade"><span class="surface-method">—</span>`
+          + `<span class="surface-path">—</span>`
+          + `<span class="surface-handler" title="handler bez endpointu">${esc(registry.unregistered.join(", "))}</span></div>`
+        : "");
+    if (diagSurfaceNoteEl) {
+      // A log holding two living boots registers the same 34 endpoints twice,
+      // and that number is the only place the doubling is visible.
+      const twice = totals.registrations && totals.registrations !== totals.endpoints
+        ? ` · ${totals.registrations} rejestracji`
+        : "";
+      diagSurfaceNoteEl.textContent = `${totals.endpoints || 0} endpointów`
+        + ` · ${totals.get || 0} GET / ${totals.post || 0} POST`
+        + ` · ${used.length} widziane w ruchu`
+        + twice;
+    }
+  }
+
   function renderDiagFeed(diagnostics) {
     if (!diagFeedEl) return;
     const source = diagnosticsDetail && diagnosticsDetail.incidents
@@ -1845,6 +1909,7 @@
     renderDiagSubsystems(diagnostics);
     renderDiagServices(diagnostics);
     renderDiagStartup(diagnostics);
+    renderDiagSurface(diagnostics);
     renderDiagFeed(diagnostics);
   }
 

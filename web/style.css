@@ -577,6 +577,23 @@ body:not([data-tab="live_monitor"]) .status-row .meta.pool-only { display: none;
 .diag-last { font-family: var(--mono); font-size: 11px; color: var(--fg-dim);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .diag-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; }
+
+/* The build's own list of what it serves: one row per endpoint. */
+.surface-body { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 0 22px; align-content: start; max-height: 42vh; overflow: auto; }
+.surface-item { display: flex; align-items: baseline; gap: 8px; padding: 4px 0;
+  border-bottom: 1px solid var(--line-soft); min-width: 0; }
+.surface-method { flex: 0 0 40px; font-family: var(--mono); font-size: 10px;
+  letter-spacing: 0.06em; color: var(--blue); }
+.surface-method.get { color: var(--mint); }
+.surface-path { flex: 1 1 auto; font-family: var(--mono); font-size: 12px; color: var(--fg-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.surface-handler { flex: 0 1 auto; font-family: var(--mono); font-size: 11px;
+  color: var(--fg-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.surface-item.seen .surface-path { color: var(--fg-strong); }
+.surface-seen { flex: 0 0 auto; font-family: var(--mono); font-size: 10px;
+  letter-spacing: 0.05em; color: var(--mint); }
+.surface-item.unmade .surface-handler { color: var(--amber); }
 .diag-host { border-top: 1px solid var(--line-soft); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
 .diag-host-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .diag-host-name { font-size: 12px; color: var(--fg-strong); overflow: hidden; text-overflow: ellipsis; }

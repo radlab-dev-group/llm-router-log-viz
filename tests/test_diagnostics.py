@@ -671,3 +671,64 @@ def test_a_refused_routing_memory_is_counted_by_its_reason():
     # Routine, not an incident: the level is INFO and the reason is a verdict.
     assert item["warn"] == 0 and item["error"] == 0
     assert not [entry for entry in snap["incidents"] if entry["subsystem"] == "memory"]
+
+
+# ------------------------------------------------------- the surface of the build
+ENDPOINT_V1_MODELS = (
+    "2026-12-06 04:53:33,167 INFO llm_router_api.register.register: "
+    "Registered endpoint GET /v1/models (OpenAIModelsV1Handler) [request_id=-]"
+)
+ENDPOINT_V1_MODELS_AGAIN = (
+    "2026-12-06 04:56:49,489 INFO llm_router_api.register.register: "
+    "Registered endpoint GET /v1/models (OpenAIModelsV1Handler) [request_id=-]"
+)
+ENDPOINT_POST = (
+    "2026-12-06 04:53:33,171 INFO llm_router_api.register.register: "
+    "Registered endpoint POST /v1/responses (OpenAIResponsesV1Handler) [request_id=-]"
+)
+HANDLER = (
+    "2026-12-06 04:56:49,478 DEBUG llm_router_api.register.auto_loader: "
+    "Instantiating OpenAIModelsV1Handler [request_id=-]"
+)
+HANDLER_ORPHAN = (
+    "2026-12-06 04:56:49,479 DEBUG llm_router_api.register.auto_loader: "
+    "Instantiating Health [request_id=-]"
+)
+
+
+def test_the_endpoints_the_build_serves():
+    parsed = parse_diagnostics_line(ENDPOINT_V1_MODELS)
+    assert parsed["kind"] == "endpoint"
+    assert parsed["subsystem"] == "registry"
+    assert (parsed["method"], parsed["path"]) == ("GET", "/v1/models")
+    assert parsed["handler"] == "OpenAIModelsV1Handler"
+    assert parse_diagnostics_line(HANDLER)["kind"] == "handler"
+    assert parse_diagnostics_line(HANDLER)["handler"] == "OpenAIModelsV1Handler"
+
+
+def test_a_restarted_router_registers_the_same_endpoints_again():
+    """34 endpoints, 68 registrations: the doubling is the restart, not a bug."""
+    snap = registry_with([
+        ENDPOINT_V1_MODELS, ENDPOINT_POST, ENDPOINT_V1_MODELS_AGAIN, HANDLER,
+    ]).snapshot()
+    registry = snap["registry"]
+    assert registry["totals"] == {
+        "endpoints": 2, "get": 1, "post": 1,
+        "registrations": 3, "handlers": 1, "instantiations": 1,
+    }
+    # GET first, then by path -- and the one registered twice says so.
+    assert [item["path"] for item in registry["endpoints"]] == ["/v1/models", "/v1/responses"]
+    models = registry["endpoints"][0]
+    assert models["registrations"] == 2
+    assert models["first_ts"] == "2026-12-06 04:53:33,167"
+    assert models["last_ts"] == "2026-12-06 04:56:49,489"
+    assert models["instantiated"] == 1
+    assert registry["endpoints"][1]["instantiated"] == 0
+    assert registry["unregistered"] == []
+    item = subsystem(snap, "registry")
+    assert item["kinds"] == {"endpoint": 3, "handler": 1}
+
+
+def test_a_handler_no_endpoint_claims_is_named():
+    snap = registry_with([ENDPOINT_V1_MODELS, HANDLER, HANDLER_ORPHAN]).snapshot()
+    assert snap["registry"]["unregistered"] == ["Health"]

@@ -1187,6 +1187,14 @@ class ConversationIndex:
                 for name, count in counter.most_common()
             ]
 
+        # `memory=-` is what `parse_codex_routing_line` writes for a decision
+        # whose line carried no memory field at all: the absence of a verdict,
+        # not a fourth one. A corpus logged by an older router is entirely made
+        # of those, and a chart of one dash at 100 % says nothing.
+        reported = Counter(
+            {name: count for name, count in session["memory_counts"].items() if name not in ("-", "")}
+        )
+
         return {
             "context": context,
             "context_stride": stride,
@@ -1194,7 +1202,7 @@ class ConversationIndex:
             "categories": bars(session["category_counts"], "category"),
             "exits": bars(session["exit_counts"], "code"),
             "modes": bars(session["mode_counts"], "mode"),
-            "memory": bars(session["memory_counts"], "memory"),
+            "memory": bars(reported, "memory"),
         }
 
     def _compact_session(self, session: Dict, steps: List[Dict]) -> Dict:
@@ -1234,6 +1242,9 @@ class ConversationIndex:
             "models": dict(session["model_counts"]),
             "memory": dict(session["memory_counts"]),
             "memory_skips": dict(session["memory_skips"]),
+            # Decisions whose line carried no memory field, so they are counted
+            # but never drawn: the chart is a verdict, this is its missing part.
+            "memory_unreported": session["memory_counts"].get("-", 0),
             "sources": [Path(name).name for name in session["sources"]],
             "source_paths": list(session["sources"]),
             "windows": len(session["window_ids"]),

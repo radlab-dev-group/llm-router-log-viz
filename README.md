@@ -354,6 +354,9 @@ sessions in ~5 s. The whole `codex/` corpus (841 requests, 219 MB) takes ~40 s.
   it refused to write what a turn taught it (`nie zapisano: <reason> ×N`) —
   `conflict 154` beside `nie zapisano 149` means the memory almost never learned
   from a conflict.
+  A decision whose line carried no `memory` field at all is counted and named in
+  that note (`N requestów bez werdyktu`) instead of being drawn as a verdict —
+  which matters on a corpus written by an older router, where every request is one.
 - **DRAWER** — deep-dive on one request (its raw payload, fetched from the byte
   offset) or one item (arguments, full text, output).
 - **Tiles** — requesty, runy, tury, komendy, błędy, `czas komend` (the sum of the

@@ -543,3 +543,32 @@ def test_a_refusal_whose_decision_never_arrived_is_not_reused(tmp_path):
     assert [step["memory"] for step in steps] == [None, "conflict"]
     assert [step["memory_skip"] for step in steps] == [None, None]
     assert index.snapshot()["sessions"][0]["memory_skips"] == {}
+
+
+def test_a_memory_verdict_of_dash_is_counted_but_not_drawn(tmp_path):
+    """An older router logs `memory=-`: the absence of a verdict, not a fourth."""
+    lines = block([], payload(BASE_ITEMS), TS1)
+    lines.append(MEMORY_SKIP)
+    lines.append(CONFLICT_DECISION)
+    lines += block([], payload(CHAIN), TS2)
+    lines.append(DECISION.replace("memory=hit", "memory=-"))
+    index = ConversationIndex(live_source=str(tmp_path / "router.log"))
+    for number, line in enumerate(lines, 1):
+        index.ingest_line(line, line_no=number)
+
+    row = index.snapshot()["sessions"][0]
+    assert row["memory"] == {"conflict": 1, "-": 1}
+    assert row["memory_unreported"] == 1
+    assert index.conversation("t-1")["charts"]["memory"] == [
+        {"memory": "conflict", "count": 1, "pct": 100.0},
+    ]
+
+
+def test_a_session_with_no_memory_verdict_at_all_draws_nothing():
+    index = ConversationIndex()
+    for number, ts in enumerate([TS1, TS2], 1):
+        index.add_payload("a.log", 10 + number, ts, payload(BASE_ITEMS), offset=0)
+    index.add_decision({"mode": "test", "memory": "-"}, source="a.log")
+    row = index.snapshot()["sessions"][0]
+    assert row["memory_unreported"] == 1
+    assert index.conversation("t-1")["charts"]["memory"] == []

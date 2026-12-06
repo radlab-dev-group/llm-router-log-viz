@@ -183,11 +183,15 @@
   // it wrote nothing back — so `conflict 154` beside `nie zapisano 149` means
   // the memory almost never learned from a conflict.
   function memoryNote(row) {
-    const skips = Object.entries(row.memory_skips || {});
+    // `memory=-` is a decision whose line carried no memory field, so it is
+    // counted and named here rather than drawn as a verdict of its own.
+    const skips = Object.entries(row.memory_skips || {})
+      .map(([reason, n]) => `nie zapisano: ${esc(reason)} ×${n}`);
+    if (row.memory_unreported) {
+      skips.push(`${row.memory_unreported} ${requestsWord(row.memory_unreported)} bez werdyktu`);
+    }
     if (!skips.length) return "";
-    return `<div class="cx-ctx-legend muted">nie zapisano: ${skips
-      .map(([reason, n]) => `${esc(reason)} ×${n}`)
-      .join(", ")}</div>`;
+    return `<div class="cx-ctx-legend muted">${skips.join(" · ")}</div>`;
   }
 
   function kvRows(pairs) {

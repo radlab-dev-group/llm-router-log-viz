@@ -647,6 +647,11 @@ class ConversationIndex:
                 "request_id": request_id or "",
                 "session": session["id"],
                 "model": str(payload.get("model") or "-"),
+                # What the request asked the backend for. The build that logs
+                # bodies says it here and not on the ``[POST]`` line, and
+                # `DashboardState` carries it over to the request record.
+                "stream": payload.get("stream")
+                if isinstance(payload.get("stream"), bool) else None,
                 "thread": str(thread),
                 "turn_id": metadata.get("turn_id") or None,
                 "root_turn_id": metadata.get("root_turn_id") or None,

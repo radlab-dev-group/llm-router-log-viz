@@ -113,3 +113,77 @@ def test_a_tagged_log_leaves_no_mark_in_what_is_parsed():
     assert state.snapshot()["hosts"]["hosts"][0]["last_reason"] == "ok"
     # And the body closed, so the history has a request in it.
     assert state.conversations.snapshot()["totals"]["requests"] == 1
+
+
+# ---------------------------------------------------------------- the request record
+def _announce(request_id):
+    return (
+        f"2026-12-06 04:56:53,647 DEBUG llm_router_api.endpoints.endpoint_i: "
+        f"[POST] v1/responses => ['openai'] [request_id={request_id}]"
+    )
+
+
+def _body(request_id, stream):
+    """One logged request, pretty printed the way the router writes it."""
+    return [
+        "2026-12-06 04:56:53,700 INFO llm_router_api.endpoints.endpoint_i: {",
+        '  "model": "auto_codex",',
+        f'  "stream": {str(stream).lower()},',
+        '  "input": []',
+        f"}} [request_id={request_id}]",
+    ]
+
+
+def test_the_body_says_whether_the_request_was_streamed():
+    """``[POST] v1/responses => [...]`` carries no ``stream=``; the body does.
+
+    The record reads ``stream`` off the older ``POST /v1/... stream=true`` line,
+    so on the build that logs bodies every request was recorded as unstreamed --
+    all 114 of them in ``sample_logs_3`` say ``"stream": true``.
+    """
+    state = DashboardState()
+    lines = [_announce(_RID)] + _body(_RID, True)
+    for number, line in enumerate(lines, 1):
+        state.add_request_line(line, line_no=number)
+    records = state.requests.requests
+    assert len(records) == 1
+    assert records[0].request_id == _RID
+    assert records[0].stream is True
+    # A client is told about the change, because the row was announced before
+    # the body that filled it in.
+    assert [row.seq for row in state.requests.changed(records[0].revision - 1)] == [1]
+
+
+def test_a_request_whose_body_says_nothing_stays_as_it_was_announced():
+    state = DashboardState()
+    lines = [
+        "2026-12-06 04:56:53,647 DEBUG llm_router_api.endpoints.endpoint_i: "
+        f"[POST] v1/responses => ['openai'] [request_id={_RID}]",
+        "2026-12-06 04:56:53,700 INFO llm_router_api.endpoints.endpoint_i: {",
+        '  "model": "auto_codex",',
+        '  "input": []',
+        f"}} [request_id={_RID}]",
+    ]
+    for number, line in enumerate(lines, 1):
+        state.add_request_line(line, line_no=number)
+    assert state.requests.requests[0].stream is False
+
+
+def test_a_body_without_an_id_names_no_request():
+    """The id is lifted off the ``}`` that closed the body; without it there is
+    nothing to join, and the record keeps whatever the announcement said."""
+    state = DashboardState()
+    lines = [
+        "2026-12-06 04:56:53,647 DEBUG llm_router_api.endpoints.endpoint_i: "
+        "[POST] v1/responses => ['openai']",
+        "2026-12-06 04:56:53,700 INFO llm_router_api.endpoints.endpoint_i: {",
+        '  "model": "auto_codex",',
+        '  "stream": true,',
+        '  "input": []',
+        "}",
+    ]
+    for number, line in enumerate(lines, 1):
+        state.add_request_line(line, line_no=number)
+    record = state.requests.requests[0]
+    assert record.request_id == ""
+    assert record.stream is False

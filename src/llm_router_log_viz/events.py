@@ -309,7 +309,7 @@ class RouterEventLog:
         # logs whatever else was in flight -- so the open slot can belong to a
         # different request by the time the decision lands, and filling it would
         # split one request across two records.
-        by_id = self._by_id(request_id)
+        by_id = self.record_by_id(request_id)
         if by_id is not None and by_id.routing is not None:
             by_id = None
         if by_id is not None:
@@ -356,13 +356,18 @@ class RouterEventLog:
         self.open_request = record
         return self.touch(self._named(record, request_id))
 
-    def _by_id(self, request_id: str) -> Optional[RequestRecord]:
+    def record_by_id(self, request_id: str) -> Optional[RequestRecord]:
         """The record the router's own id names, newest first.
 
         The id is on every line of a request's life, so a decision, a backend
         and a reply can each find *their* request instead of taking whatever
         slot happens to be open -- which is the difference between a log with
         one request in flight and one with four gunicorn workers' worth.
+
+        It is public because the request bodies are read by another module: the
+        ``stream`` a request asked for is written inside the body, not on the
+        ``[POST]`` line, and only :class:`~llm_router_log_viz.state.DashboardState`
+        holds both halves.
         """
         if not request_id:
             return None
@@ -454,7 +459,7 @@ class RouterEventLog:
     ) -> Optional[RequestRecord]:
         # The host is the one field a wrong record cannot take back, so the id
         # is asked for first here too.
-        record = self._by_id(request_id) or self.open_request
+        record = self.record_by_id(request_id) or self.open_request
         if record is None:
             return None
         record.config_id = config_id

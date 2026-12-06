@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from typing import Deque, Dict, List, Optional, Tuple
 
 from .events import RouterEventLog, parse_ts_epoch
@@ -19,6 +19,9 @@ MAX_REQUESTS = 2000
 #: changes are: a decision is logged before its reply lands, so a client is
 #: told about it twice -- once when it is decided, once when it is answered.
 MAX_EVENT_CHANGES = 4096
+#: How many bodies may be waiting for the request they belong to. A router with
+#: four workers holds four; the rest is a log that never announces what it logs.
+MAX_PENDING_STREAM = 512
 SESSION_GAP_S = 120.0
 BUCKET_S = 30
 
@@ -64,6 +67,9 @@ class DashboardState:
         # carry the whole agent conversation, so the tail feeds the history index
         # as well. Its detail lives behind /api/conversations, not in the stream.
         self.conversations = ConversationIndex()
+        #: ``{request_id: stream}`` of a body that closed *before* the request it
+        #: belongs to was announced -- see :meth:`_stream_from_body`.
+        self._pending_stream: "OrderedDict[str, bool]" = OrderedDict()
 
     # ----------------------------------------------------------------- raw
     def add_raw_line(self, line: str) -> None:
@@ -180,7 +186,9 @@ class DashboardState:
         # the agent had read -- a README documenting the `Codex routing:`
         # format, a tool output that pasted a log -- so the lines between the
         # braces are not log lines and must not reach anyone.
-        self.conversations.ingest_line(line, line_no=line_no)
+        step = self.conversations.ingest_line(line, line_no=line_no)
+        if step is not None:
+            self._stream_from_body(step)
         if self.conversations.is_body_line(line):
             return None
         self.hosts.ingest(line, line_no=line_no)
@@ -190,6 +198,9 @@ class DashboardState:
         if result is None:
             return None
         kind, record = result
+        if record is not None and record.request_id in self._pending_stream:
+            # A body that closed before this request was announced.
+            self._set_stream(record, self._pending_stream.pop(record.request_id))
         if kind == "routing" and record is not None and record.routing is not None:
             ev = self.add_event(record.routing)
             ev["duration_ms"] = record.duration_ms
@@ -215,6 +226,38 @@ class DashboardState:
         if len(self.requests.requests) > MAX_REQUESTS:
             self.requests.requests.pop(0)
         return kind
+
+    def _stream_from_body(self, step: dict) -> None:
+        """Whether the request was streamed, from the body that asked for it.
+
+        ``RequestRecord.stream`` is read off the ``POST /v1/... model=X
+        stream=true`` line, a shape the older build writes and this one does not:
+        the build that logs bodies writes ``"stream": true`` inside them, and all
+        114 bodies of ``sample_logs_3`` say it. So the record was reading
+        ``false`` about 98 streamed requests, and the ``request_id`` the ``}``
+        that closed the body carried is what joins the two halves.
+        """
+        request_id = step.get("request_id")
+        stream = step.get("stream")
+        if not request_id or stream is None:
+            return
+        record = self.requests.record_by_id(request_id)
+        if record is None:
+            # The router writes the body when it *receives* a request and the
+            # decision when it dispatches it, so with two in flight -- and for
+            # the 16 requests of ``sample_logs_3`` that were announced by
+            # neither -- the body closes before the request exists. It waits.
+            self._pending_stream[request_id] = bool(stream)
+            while len(self._pending_stream) > MAX_PENDING_STREAM:
+                self._pending_stream.popitem(last=False)
+            return
+        self._set_stream(record, bool(stream))
+
+    def _set_stream(self, record, stream: bool) -> None:
+        if record.stream == stream:
+            return
+        record.stream = stream
+        self.requests.touch(record)
 
     # --------------------------------------------------------- transitions
     def _transition_matrix(self, session_id: Optional[int] = None) -> Dict[str, Dict[str, int]]:

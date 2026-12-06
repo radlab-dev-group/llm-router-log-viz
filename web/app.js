@@ -1273,11 +1273,20 @@
     return value && value !== "-" ? esc(value) : `<span class="muted">—</span>`;
   }
 
+  // A GET is answered by the router itself, so no upstream ever replies to it:
+  // it stays "open" forever unless it is told apart from a request that is
+  // genuinely still in flight.
+  function isGet(row) {
+    return String(row.endpoint || "").startsWith("GET");
+  }
+
   function requestRowHtml(row, peak) {
+    const get = isGet(row);
     const tip = [
       `request routera ${row.request_id || "-"}`,
       row.endpoint && row.endpoint !== "-" ? row.endpoint : "",
       row.model && row.model !== "-" ? `model ${row.model}` : "",
+      row.stream ? "strumień" : "",
       row.config_id && row.config_id !== "-" ? `config ${row.config_id}` : "",
       row.engine && row.engine !== "-" ? `engine ${row.engine}` : "",
       row.error_type && row.error_type !== "-" ? `${row.error_type}: ${row.error_message}` : "",
@@ -1297,7 +1306,11 @@
       : dashIf(row.config_id);
     const status = row.status != null
       ? `<span class="kv"><span class="v ${row.status >= 400 ? "err" : ""}">${esc(row.status)}</span></span>`
-      : `<span class="muted">otwarty</span>`;
+      : get
+        // The router serves ``GET /v1/models`` itself, so there is no upstream
+        // to log a reply for and nothing will ever close this row.
+        ? `<span class="muted" title="GET serwuje router sam — żaden upstream nie odpowiada, więc nie ma reply">brak reply</span>`
+        : `<span class="muted">otwarty</span>`;
     let dur = `<span class="muted">—</span>`;
     if (row.duration_ms != null) {
       const width = peak > 0 ? Math.max(3, Math.round((row.duration_ms / peak) * 100)) : 3;
@@ -1310,7 +1323,7 @@
     const reqId = row.request_id
       ? `<span class="mono">${esc(row.request_id.slice(0, 8))}</span>`
       : `<span class="muted">—</span>`;
-    return `<tr class="${row.status == null ? "open" : ""}" title="${esc(tip)}">`
+    return `<tr class="${row.status == null && !get ? "open" : ""}" title="${esc(tip)}">`
       + `<td class="seq">${esc(row.seq)}</td>`
       + `<td>${esc(shortTs(row.ts))}</td>`
       + `<td>${announced}</td>`
@@ -1332,8 +1345,12 @@
     const routed = rows.filter((row) => row.host && row.host !== "-");
     const answered = rows.filter((row) => row.status != null);
     const errors = answered.filter((row) => row.status >= 400);
-    const gets = rows.filter((row) => String(row.endpoint || "").startsWith("GET"));
-    const silent = rows.length - answered.length;
+    const gets = rows.filter(isGet);
+    // "bez reply" counts the rows that could have been closed and were not. A GET
+    // cannot be: the router answers it itself, so it is counted apart instead of
+    // reading as thirty-one requests still in flight.
+    const silent = rows.filter((row) => row.status == null && !isGet(row)).length;
+    const streamed = rows.filter((row) => row.stream).length;
     const chips = [
       ["ogłoszone", rows.length, ""],
       ["skierowane", routed.length, ""],
@@ -1341,6 +1358,7 @@
       ["bez reply", silent, silent ? "warn" : ""],
       ["błędy", errors.length, errors.length ? "bad" : ""],
       ["GET", gets.length, ""],
+      ["strumień", streamed, ""],
     ];
     reqChipsEl.innerHTML = chips.map(([label, value, cls]) =>
       `<span class="req-chip ${cls}"><b>${esc(String(value))}</b> ${esc(label)}</span>`).join("");

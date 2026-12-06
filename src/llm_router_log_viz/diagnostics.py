@@ -31,6 +31,11 @@ answers the adjacent questions the same log file contains — for the
     Stream type: StreamConversion.OPENAI
     Masking mappings: {}
     Codex routing memory not written: incomparable history
+    Starting LLM‑Router API with gunicorn
+      -> Running LLM-Router version: 1.1.13
+    Codex semantic routing disabled: ValueError
+    Failed to clear Redis buffers: Error -2 connecting to http://10.0.0.5:6379. ...
+    Failed to start the server
 
 Everything is folded into per-subsystem counters plus a recent incident feed;
 ``snapshot()`` returns the shape the UI renders directly. Parsing is tolerant:
@@ -40,6 +45,12 @@ The last five shapes are not incidents: they are what the router *started as*
 and how it took each request in. The configuration is lifted out of the line
 feed into :attr:`DiagnosticsRegistry.config`, because a log of 398 MB answers
 the question "why is this file so big" with a single WARNING line.
+
+The last five are the router's own account of coming up, and they are the only
+place that says how many times it did: a log holding three boots, one of which
+died on an unreachable Redis, reads ``boot ×3`` next to one ``start_failed``
+and one ``redis`` -- and the ``Codex semantic routing disabled`` WARNING is
+what explains a whole file of decisions reading ``semantic=-``.
 """
 from __future__ import annotations
 
@@ -181,12 +192,26 @@ _AUTH_INIT_RE = re.compile(r"\[AUTH\]\s*(?P<line>Auth system initialized.*)$")
 _VERBOSE_RE = re.compile(r"VERBOSE MODE IS ON:\s*(?P<text>.+)$")
 _TRIGGER_MODEL_RE = re.compile(r"Overriding trigger model:\s*(?P<model>\S+)")
 _FALLBACK_MODE_RE = re.compile(r"Overriding fallback mode:\s*(?P<mode>\S+)")
-_EMBEDDING_RE = re.compile(r"Loading embedding model:\s*(?P<path>\S+)")
+# ``Overriding`` is the configured path and ``Loading`` the one that was read;
+# a router told by an environment variable which model to use prints both.
+_EMBEDDING_RE = re.compile(r"(?:Loading|Overriding) embedding model:\s*(?P<path>\S+)")
 _EMBEDDING_DONE_RE = re.compile(r"Embedding model loaded successfully\.")
 _INDEX_BUILT_RE = re.compile(
     r"Index built:\s*(?P<targets>\d+) targets,\s*(?P<embeddings>\d+) total embeddings\."
 )
 _UTILITY_PIPELINE_RE = re.compile(r"utils pipeline:\s*\[(?P<plugins>[^\]]*)\]")
+# The banner a boot prints, and the version it prints under it. ``LLM‑Router``
+# is spelled with a non-breaking hyphen (U+2011), which is why this is a dot.
+_BOOT_RE = re.compile(r"Starting LLM.Router API with (?P<server>gunicorn|waitress)")
+_VERSION_RE = re.compile(r"Running LLM-Router version:\s*(?P<version>\S+)")
+# The semantic classifier is what the routing memory learns from: when it does
+# not load, every decision reads ``semantic=-`` and the memory stays empty.
+_SEMANTIC_DISABLED_RE = re.compile(r"Codex semantic routing disabled:\s*(?P<error>.+?)\s*$")
+_REDIS_FAILED_RE = re.compile(r"Failed to clear Redis buffers:\s*(?P<error>.+?)\s*$")
+# ``Error -2 connecting to http://10.0.0.5:6379. Name or service not known.``
+# -- the sentence ends with the address, dot included.
+_REDIS_URL_RE = re.compile(r"(?P<url>https?://[^\s]+)")
+_START_FAILED_RE = re.compile(r"\bFailed to start the server\b")
 _STREAM_TYPE_RE = re.compile(r"Stream type:\s*(?P<kind>[A-Za-z0-9_.]+)")
 _MASKING_RE = re.compile(r"Masking mappings:\s*(?P<mappings>.+?)\s*$")
 _MEMORY_SKIP_RE = re.compile(r"Codex routing memory not written:\s*(?P<reason>.+?)\s*$")
@@ -539,6 +564,40 @@ def parse_diagnostics_line(line: str, line_no: int = 0) -> Optional[Dict]:
                       plugins=plugins, text=", ".join(plugins),
                       message=f"potok: {', '.join(plugins)}")
 
+    match = _VERSION_RE.search(line)
+    if match:
+        return result(kind="startup", subsystem="startup", what="version",
+                      version=match.group("version"), text=match.group("version"),
+                      message=f"wersja {match.group('version')}")
+
+    match = _BOOT_RE.search(line)
+    if match:
+        return result(kind="startup", subsystem="startup", what="boot",
+                      server=match.group("server"), text=match.group("server"),
+                      message=f"rozruch: {match.group('server')}")
+
+    match = _SEMANTIC_DISABLED_RE.search(line)
+    if match:
+        error = match.group("error").strip()
+        return result(kind="startup", subsystem="startup", what="semantic_disabled",
+                      error=error, text=error,
+                      message=f"semantyczny routing Codex wyłączony: {error}")
+
+    match = _REDIS_FAILED_RE.search(line)
+    if match:
+        error = match.group("error").strip()
+        url = _REDIS_URL_RE.search(error)
+        return result(kind="startup", subsystem="startup", what="redis",
+                      error=error,
+                      url=url.group("url").rstrip(".") if url else "",
+                      text=error,
+                      message=f"bufory Redis: {error[:160]}")
+
+    if _START_FAILED_RE.search(line):
+        return result(kind="startup", subsystem="startup", what="start_failed",
+                      text="Failed to start the server",
+                      message="serwer nie wystartował")
+
     match = _STREAM_TYPE_RE.search(line)
     if match:
         return result(kind="stream", subsystem="request", what=match.group("kind"),
@@ -581,6 +640,7 @@ class DiagnosticsRegistry:
         "pipeline": "pipeline",
         "gunicorn": "gunicorn",
         "waitress": "waitress",
+        "version": "version",
     }
 
     def __init__(self) -> None:

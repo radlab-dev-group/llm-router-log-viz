@@ -1576,8 +1576,22 @@
     const keepAlive = (diagnostics && diagnostics.keep_alive) || {};
     const config = (diagnostics && diagnostics.config) || {};
     const startup = (diagnostics && diagnostics.startup) || [];
+    // The router's own account of coming up: how many times it started, whether
+    // one of those starts died, and whether the semantic classifier -- the one
+    // the routing memory learns from -- ever loaded.
+    const byWhat = {};
+    for (const item of startup) byWhat[item.what] = item;
+    const bootChips = [
+      byWhat.boot ? ["rozruchy", byWhat.boot.count, ""] : null,
+      byWhat.start_failed ? ["nie wystartował", byWhat.start_failed.count, "chip-bad"] : null,
+      byWhat.redis ? ["Redis", byWhat.redis.count, "chip-bad"] : null,
+      byWhat.semantic_disabled
+        ? ["semantyka", byWhat.semantic_disabled.text || "off", "chip-warn"]
+        : null,
+    ].filter(Boolean);
     diagStartupEl.innerHTML = `
       <div class="section-label">konfiguracja</div>
+      ${config.version ? `<div class="kv-row"><span class="k">wersja</span><span class="mono">${esc(config.version)}</span></div>` : ""}
       <div class="kv-row"><span class="k">trigger</span><span class="mono">${esc(config.trigger_model || "—")}</span></div>
       <div class="kv-row"><span class="k">tryb fallback</span><span class="mono">${esc(config.fallback_mode || "—")}</span></div>
       ${config.pipeline && config.pipeline.length
@@ -1604,6 +1618,7 @@
         ["zly api_type", keepAlive.unsupported_api_type, keepAlive.unsupported_api_type ? "chip-warn" : ""],
       ])}
       <div class="section-label">start serwera</div>
+      ${bootChips.length ? chipRow(bootChips) : ""}
       ${startup.length ? startup.map((item) => `
         <div class="feed-row lv-info">
           <span class="feed-ts">${esc(shortTs(item.ts))}</span>

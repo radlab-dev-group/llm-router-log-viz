@@ -148,6 +148,25 @@ MEMORY_SKIP = (
     "2026-12-01 10:00:44,400 INFO llm_router_api.endpoints.endpoint_i: "
     "Codex routing memory not written: incomparable history"
 )
+# A reinstalled router (1.1.13) writes its own banner on the way up -- with a
+# non-breaking hyphen (U+2011) in ``LLM‑Router`` -- and tags every line with
+# the request it belongs to.
+BOOT = "2026-12-06 04:49:28,714 INFO __main__: Starting LLM‑Router API with gunicorn"
+VERSION = "2026-12-06 04:53:33,159 INFO ep:   -> Running LLM-Router version: 1.1.13 [request_id=-]"
+EMBEDDING_OVERRIDE = (
+    "2026-12-06 04:53:26,347 INFO ep: Overriding embedding model: "
+    "/mnt/data2/llms/models/community/google/embeddinggemma-2 [request_id=-]"
+)
+SEMANTIC_DISABLED = (
+    "2026-12-06 04:53:33,136 WARNING ep: Codex semantic routing disabled: ValueError "
+    "[request_id=-]"
+)
+REDIS_FAILED = (
+    "2026-12-06 04:49:40,510 ERROR llm_router_api.core.lb.provider_strategy_facade: "
+    "Failed to clear Redis buffers: Error -2 connecting to "
+    "http://192.168.100.67:6379. Name or service not known."
+)
+START_FAILED = "2026-12-06 04:49:49,712 ERROR __main__: Failed to start the server"
 
 
 # ---------------------------------------------------------------- line parsing
@@ -447,6 +466,45 @@ def test_stream_and_masking_are_per_request_evidence():
     mapped = parse_diagnostics_line(MASKING_MAPPED)
     assert mapped["what"] == "mapped"
     assert mapped["mappings"] == '{"PESEL": "<id>"}'
+
+
+def test_the_router_s_own_account_of_coming_up():
+    """A log of 484 602 lines holds three boots, and says so in five lines."""
+    assert parse_diagnostics_line(BOOT)["what"] == "boot"
+    assert parse_diagnostics_line(BOOT)["server"] == "gunicorn"
+    assert parse_diagnostics_line(VERSION)["what"] == "version"
+    assert parse_diagnostics_line(VERSION)["text"] == "1.1.13"
+    disabled = parse_diagnostics_line(SEMANTIC_DISABLED)
+    assert disabled["what"] == "semantic_disabled"
+    assert disabled["error"] == "ValueError"
+    redis = parse_diagnostics_line(REDIS_FAILED)
+    assert redis["what"] == "redis"
+    assert redis["url"] == "http://192.168.100.67:6379"
+    assert parse_diagnostics_line(START_FAILED)["what"] == "start_failed"
+    # ``Overriding`` is the configured path, ``Loading`` the one that was read.
+    assert parse_diagnostics_line(EMBEDDING_OVERRIDE)["what"] == "embedding"
+    assert parse_diagnostics_line(EMBEDDING_OVERRIDE)["text"].endswith("embeddinggemma-2")
+
+
+def test_a_boot_that_died_is_an_incident_and_a_start_that_survived_is_not():
+    snap = registry_with([BOOT, BOOT, REDIS_FAILED, START_FAILED, VERSION]).snapshot()
+    item = subsystem(snap, "startup")
+    assert item["kinds"] == {"boot": 2, "redis": 1, "start_failed": 1, "version": 1}
+    assert item["count"] == 5
+    assert item["warn"] == 0 and item["error"] == 2
+    kinds = [entry["kind"] for entry in snap["incidents"]]
+    assert kinds == ["start_failed", "redis"]
+    assert snap["config"]["version"] == "1.1.13"
+
+
+def test_a_disabled_semantic_classifier_warns_once_per_boot():
+    parsed = parse_diagnostics_line(SEMANTIC_DISABLED)
+    assert parsed["level"] == "warn"
+    snap = registry_with([SEMANTIC_DISABLED, SEMANTIC_DISABLED]).snapshot()
+    item = subsystem(snap, "startup")
+    assert item["kinds"] == {"semantic_disabled": 2}
+    assert item["warn"] == 2
+    assert len(snap["incidents"]) == 2
 
 
 def test_config_is_lifted_out_of_the_line_feed():
